@@ -126,6 +126,8 @@ class NavSession @Inject constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var destination: LatLng? = null
+    /** Where the destination's looked-up address stands, for the arrival's side (`Place.addressAt`). */
+    private var addressAt: LatLng? = null
     private var lastRecheckMs = 0L
     private var recheckSpread = app.vela.core.util.Jitter.factor()
     // Fast-heal pacing for a DEGRADED route (abbreviated steps / no live traffic): reference of
@@ -287,10 +289,12 @@ class NavSession @Inject constructor(
         destinationAddress: String = "",
         from: LatLng? = null,
         fromCourseDeg: Double? = null,
+        addressAt: LatLng? = null,
     ) {
         // The arrival says its side whichever router made the route (NavEngine.withArrivalSide).
-        @Suppress("NAME_SHADOWING") val route = NavEngine.withArrivalSide(route, destination)
+        @Suppress("NAME_SHADOWING") val route = NavEngine.withArrivalSide(route, destination, addressAt)
         this.destination = destination
+        this.addressAt = addressAt
         this.mode = mode
         plannedWayName = null
         sessionGen += 1               // orphan any in-flight reroute/recheck from a previous session
@@ -340,6 +344,9 @@ class NavSession @Inject constructor(
             // "<1 min / 10 ft" (worst while "Searching for GPS" holds off the first fix).
             remainingDistance = route.distanceMeters,
             remainingDuration = route.durationInTrafficSeconds ?: route.durationSeconds,
+            // A drive started at a standstill may say its first road's "Continue on X for N" once
+            // it is rolling (NavEngine.startContinueLine); a start already rolling does not.
+            startContinue = !app.vela.core.data.TrackRide.isTrack(route),
         )
         // The opener ([openerFor]) is the first thing the voice says on every drive, so it honors
         // the spoken-street-names switch too (issue #596). The BANNER keeps `first`: the switch is
@@ -378,9 +385,10 @@ class NavSession @Inject constructor(
             // no road, as Google does; "Starting navigation. Start your route" said at speed read
             // as being told to start what the car was already doing.
             val rolling = rollingOpener(route, from, fromCourseDeg, lastImperial)
-            if (rolling == null) voice.speakOpener(openerFor(route))
+            if (rolling == null) openerFor(route)?.let { voice.speakOpener(it) }
             else {
                 note("start: already going the route's way")
+                _state.update { s -> s.copy(nav = s.nav.copy(startContinue = false)) }
                 if (rolling.isNotEmpty()) voice.speakOpener(rolling)
             }
         }
@@ -394,10 +402,14 @@ class NavSession @Inject constructor(
 
     /** The line [start] opens a drive of [route] with: the start phrase and the first instruction,
      *  with its compass heading and the spoken-street-names switch applied. */
-    fun openerFor(route: Route, imperial: Boolean = false): String {
+    fun openerFor(route: Route, imperial: Boolean = false): String? {
         if (app.vela.core.data.TrackRide.isTrack(route)) return trackStartLine(route, 0, 0.0, imperial).text
         val first = Heading.withCardinal(route.maneuvers.firstOrNull()?.spokenInstruction().orEmpty(), route.polyline)
-        return app.vela.core.i18n.NavStringsRegistry.current().startNav(first)
+        val words = app.vela.core.i18n.NavStringsRegistry.current()
+        // A drive whose first spoken step comes before its "Continue for" line could: Google says
+        // no "Head west on" there, and its first words are that step's own line.
+        val near = mode == TravelMode.DRIVE && (NavEngine.firstSpokenM(route) ?: Double.MAX_VALUE) < NavEngine.CONTINUE_MIN_M
+        return if (near) words.openerNearStep(first) else words.startNav(first)
     }
 
     /**
@@ -446,7 +458,7 @@ class NavSession @Inject constructor(
     fun prepareStart(route: Route, imperial: Boolean, onDone: () -> Unit = {}) {
         if (_state.value.navigating || route.maneuvers.isEmpty()) { onDone(); return }
         // In speaking order, so a start that cannot wait for all of them has the first ones.
-        val lines = listOf(openerFor(route, imperial)) + NavEngine.startPrompts(route, imperial, trackRide = app.vela.core.data.TrackRide.isTrack(route)) +
+        val lines = listOfNotNull(openerFor(route, imperial)) + NavEngine.startPrompts(route, imperial, trackRide = app.vela.core.data.TrackRide.isTrack(route), cornerQuiet = mode == TravelMode.DRIVE) +
             listOfNotNull(app.vela.core.i18n.NavStringsRegistry.current().toTrackStart().takeIf { app.vela.core.data.TrackRide.isTrack(route) })
         val left = java.util.concurrent.atomic.AtomicInteger(lines.size)
         lines.forEach { voice.prepare(it) { if (left.decrementAndGet() == 0) onDone() } }
@@ -468,8 +480,9 @@ class NavSession @Inject constructor(
         if (key == prewarmKey && !spoke) return
         prewarmKey = key
         // After the events below are spoken: speak() runs first on the same worker.
-        val lines = NavEngine.upcomingPrompts(route, nav.stepIndex, nav.spoken, speedMps, imperial, trackRide = app.vela.core.data.TrackRide.isTrack(route))
-        scope.launch { lines.forEach { voice.prepare(it) } }
+        val lines = NavEngine.upcomingPrompts(route, nav.stepIndex, nav.spoken, speedMps, imperial, trackRide = app.vela.core.data.TrackRide.isTrack(route), toTurnM = nav.distanceToNextManeuver, chainedStep = nav.chainedStep, chainedStepBands = nav.chainedBands, cornerQuiet = mode == TravelMode.DRIVE)
+        // Then "Rerouting" and the distance clauses, kept for the drive (SpokenPieces).
+        scope.launch { voice.prepareAll(lines, SpokenPieces.forDrive(imperial)) }
     }
 
     fun stop() {
@@ -662,7 +675,7 @@ class NavSession @Inject constructor(
         val course = bearingDeg.takeIf { accuracyM == null || accuracyM <= NavEngine.HEADING_MAX_ACC_M }
         val departCourse = lastBearing
         val (engineNext, engineEvents) = NavEngine.update(route, nav, loc, imperial, speedMps, movingFloor, offRoute, farOff, course, stopAhead, headingMinMps(),
-            trackRide = app.vela.core.data.TrackRide.isTrack(route))
+            trackRide = app.vela.core.data.TrackRide.isTrack(route), cornerQuiet = mode == TravelMode.DRIVE)
         // A track ride (TrackRide) away from its line (TrackGuide.away): the engine still counts
         // from the track's start (or the last point reached), so its turns and distances are not
         // the rider's. The banner says to go to the start, or back to the route, with the distance
@@ -977,8 +990,20 @@ class NavSession @Inject constructor(
             note("resumed off the route -> rerouting")
             reroute(loc, lastBearing)
         } else {
-            voice.speak(resumeLine(), interrupt = false)
+            resumeHere(route, loc, lastTrustedSpeedMps)
         }
+    }
+
+    /** A drive resuming with the car at [loc]: progress moves there first, then the step ahead is
+     *  said. Progress was held where the drive paused, so the line after the hold named the turn it
+     *  was paused before, and a turn the car had just made got its near line once progress caught up. */
+    private fun resumeHere(route: Route, loc: LatLng, speedMps: Double?) {
+        val path = route.polyline
+        if (path.size >= 2) {
+            val along = NavEngine.projectNearAnchor(path, RouteProjection.cumulative(path), loc, _state.value.nav.traveledM).first
+            _state.update { if (it.route !== route) it else it.copy(nav = NavEngine.resumedAt(route, it.nav, along, speedMps)) }
+        }
+        voice.speak(resumeLine(), interrupt = false)
     }
 
     /**
@@ -1008,7 +1033,7 @@ class NavSession @Inject constructor(
             backOnRouteHits = 0
             note("auto-resumed: moving and back on the route")
             _state.update { it.copy(paused = false) }
-            voice.speak(resumeLine(), interrupt = false)
+            resumeHere(route, loc, speedMps)
         }
     }
 
@@ -1079,9 +1104,10 @@ class NavSession @Inject constructor(
                 fasterSavingSeconds = 0.0,
             )
         }
-        voice.speak(app.vela.core.i18n.NavStringsRegistry.current().fasterRoute(firstSpoken), interrupt = true)
+        voice.speak(fasterRouteLine(faster, firstSpoken), interrupt = true)
         note("accepted faster route (${faster.maneuvers.size} steps)")
     }
+
 
     fun dismissFasterRoute() {
         // Remember what was dismissed so the next recheck doesn't re-offer (and re-speak) the
@@ -1124,6 +1150,10 @@ class NavSession @Inject constructor(
     @Volatile private var noSignalReroute = false
     private var backCum: Pair<List<LatLng>, DoubleArray>? = null
     @Volatile private var standInRetryAtMs = 0L
+    /** How many times the stand-in [standInTurnWaitsFor] waited for Google's route to stop turning
+     *  the car round ([STAND_IN_TURN_WAITS] at most). */
+    private var standInTurnWaits = 0
+    private var standInTurnWaitsFor: Route? = null
 
     /** Drive [candidate] from here, a re-check's route on a line the car is on. */
     private fun adoptRecheck(candidate: Route, candidateEta: Double, remainingStops: List<NavStop>) {
@@ -1272,13 +1302,20 @@ class NavSession @Inject constructor(
             // Google's line may replace a route that is not, but never by turning the car round:
             // a re-check asks without a heading, and right after the reroute that set Google's
             // routes aside the car is still going the other way.
+            // Sets off against the car or behind it where it is: never offered, and a stand-in
+            // waits for it to be asked again past the corner.
+            val turnsRoundHere = mode == TravelMode.DRIVE && (lastBearing ?: movingCourse)?.let { h ->
+                app.vela.core.data.RouteGeometry.startsAgainst(candidate.polyline, h) ||
+                    app.vela.core.data.RouteGeometry.startsBehind(candidate.polyline, h)
+            } == true
             val lineOk = mode == TravelMode.DRIVE && RouteHeal.offGoogleLine(current) && run {
                 val h = lastBearing ?: movingCourse ?: return@run false
                 !app.vela.core.data.RouteGeometry.startsAgainst(candidate.polyline, h) &&
                     !app.vela.core.data.RouteGeometry.startsBehind(candidate.polyline, h) &&
-                    !app.vela.core.data.RouteGeometry.goesBack(candidate.polyline, trackTo(car, h))
+                    !app.vela.core.data.RouteGeometry.goesBack(candidate.polyline, trackTo(car, h)) &&
+                    !app.vela.core.data.RouteGeometry.doublesBack(candidate.polyline, candidate.legs.firstOrNull()?.distanceMeters ?: Double.MAX_VALUE)
             }
-            val gains = if (sameCourse && candidate.drivable) RouteHeal.gains(current, candidate, lineOk) else null
+            val gains = if (sameCourse && candidate.drivable && !turnsRoundHere) RouteHeal.gains(current, candidate, lineOk) else null
             if (gains != null) {
                 lastSwapReason = "heal"
                 adoptRecheck(candidate, candidateEta, remainingStops)
@@ -1291,7 +1328,11 @@ class NavSession @Inject constructor(
             }
             // A STAND-IN gives way to Google's route on other roads too (RouteHeal.standIn), at once,
             // with the faster-route chime and a line on screen so the change is not a surprise.
-            when (RouteHeal.standIn(current, candidate, lineOk, turnOutOfReach(firstTurnAheadM(candidate, car), lastTrustedSpeedMps))) {
+            if (current !== standInTurnWaitsFor) { standInTurnWaitsFor = current; standInTurnWaits = 0 }
+            // Asked a few times past the corner; a Google route that still turns the car round
+            // means it would, and the stand-in goes back to the plain cadence.
+            val waitTurn = turnsRoundHere && standInTurnWaits < STAND_IN_TURN_WAITS
+            when (RouteHeal.standIn(current, candidate, lineOk, turnOutOfReach(firstTurnAheadM(candidate, car), lastTrustedSpeedMps), waitTurn)) {
                 RouteHeal.StandIn.SWITCH -> {
                     lastSwapReason = "stand-in"
                     adoptRecheck(candidate, candidateEta, remainingStops)
@@ -1301,8 +1342,12 @@ class NavSession @Inject constructor(
                     return@launch
                 }
                 RouteHeal.StandIn.WAIT -> {
-                    standInRetryAtMs = SystemClock.elapsedRealtime() + STAND_IN_RETRY_MS
-                    note("recheck: Google's route is back, its first turn is out of reach, asking again past it")
+                    if (waitTurn) standInTurnWaits++
+                    standInRetryAtMs = SystemClock.elapsedRealtime() + if (waitTurn) STAND_IN_TURN_RETRY_MS else STAND_IN_RETRY_MS
+                    note(
+                        if (waitTurn) "recheck: Google's route is back, it turns the car round from here, asking again past it"
+                        else "recheck: Google's route is back, its first turn is out of reach, asking again past it",
+                    )
                     return@launch
                 }
                 RouteHeal.StandIn.NO -> Unit
@@ -1312,6 +1357,12 @@ class NavSession @Inject constructor(
             // the arrival time above has already taken it. Offered, it was the road being driven.
             if (sameCourse && app.vela.core.data.RouteGeometry.sameRoad(current.polyline, candidate.polyline)) {
                 note("recheck: kept current route (same road, candidate saves ${saving.toInt()} s, traffic=$trafficAware)")
+                return@launch
+            }
+            // A route that turns the car round where it is is not a faster route: accepted, the
+            // car is off it at once and a reroute follows.
+            if (turnsRoundHere) {
+                note("recheck: kept current route (the candidate turns the car round here, saves ${saving.toInt()} s)")
                 return@launch
             }
             // A candidate similar to one the user DISMISSED is only re-offered when it beats the
@@ -1721,6 +1772,9 @@ class NavSession @Inject constructor(
                         distanceToNextManeuver = r.maneuvers.firstOrNull()?.distanceMeters ?: 0.0,
                         remainingDistance = r.distanceMeters,
                         remainingDuration = r.durationInTrafficSeconds ?: r.durationSeconds,
+                        // Google's "Continue for" the distance once the car is rolling along the new
+                        // route, when its next step is a way off (NavEngine.startContinueLine).
+                        startContinue = !app.vela.core.data.TrackRide.isTrack(r),
                     ), r, late),
                     maneuverText = r.maneuvers.firstOrNull()?.instruction.orEmpty(),
                     remainingDistance = r.distanceMeters,
@@ -1836,7 +1890,7 @@ class NavSession @Inject constructor(
     private fun openQuietStart(route: Route?) {
         if (!quietStart) return
         quietStart = false
-        route?.let { voice.speakOpener(openerFor(it)) }
+        route?.let { r -> openerFor(r)?.let { voice.speakOpener(it) } }
     }
 
     /**
@@ -1853,7 +1907,7 @@ class NavSession @Inject constructor(
      */
     /** [driveableRaw], with the arrival's side filled in from the destination pin ([NavEngine.withArrivalSide]). */
     private suspend fun driveable(routes: List<Route>, from: LatLng, dest: LatLng, nameWithinMs: Long? = null, departBearingDeg: Double? = null): Route? =
-        driveableRaw(routes, from, dest, nameWithinMs, departBearingDeg)?.let { NavEngine.withArrivalSide(it, destination ?: dest) }
+        driveableRaw(routes, from, dest, nameWithinMs, departBearingDeg)?.let { NavEngine.withArrivalSide(it, destination ?: dest, addressAt) }
 
     private suspend fun driveableRaw(routes: List<Route>, from: LatLng, dest: LatLng, nameWithinMs: Long? = null, departBearingDeg: Double? = null): Route? {
         val top = routes.firstOrNull() ?: return null
@@ -1900,6 +1954,8 @@ class NavSession @Inject constructor(
         const val BACK_TO_ROUTE_BEHIND_M = 500.0  // the way back may point this far behind where the car left the route
         const val REJOIN_MIN_LEFT_MS = 3_000L     // a reroute asks for the way back only with this much of its deadline left
         const val STAND_IN_RETRY_MS = 15_000L     // a stand-in whose new first turn was out of reach asks again after this
+        const val STAND_IN_TURN_RETRY_MS = 6_000L // ...and one whose Google route turned the car round, once past the corner
+        const val STAND_IN_TURN_WAITS = 4         // asks per stand-in before a turning-round Google route is taken as meant
         const val DEGRADED_FAST_TRIES = 6          // ~2 min of fast heal attempts per degraded route
         // A recheck candidate whose sampled points all sit within this of the current route line
         // counts as the SAME course -> its fresh ETA recalibrates the shown arrival time. Tighter
@@ -2164,4 +2220,17 @@ class NavSession @Inject constructor(
             return primary to secondary
         }
     }
+}
+
+/**
+ * What the voice says on taking [faster]: "Taking the faster route." and its first step
+ * ([firstSpoken]), unless that step is the departure. The car is already on the road: a bare
+ * departure said "Taking the faster route. Start your route." on a freeway (user drive
+ * 2026-12-02), and the line the engine says next for the road ahead waited behind it.
+ */
+internal fun fasterRouteLine(faster: Route, firstSpoken: String): String {
+    val words = app.vela.core.i18n.NavStringsRegistry.current()
+    val first = faster.maneuvers.firstOrNull()
+    return if (first == null || first.type == ManeuverType.DEPART || firstSpoken.isBlank()) words.fasterRoute("").trim()
+    else words.fasterRoute(firstSpoken)
 }

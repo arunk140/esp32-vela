@@ -62,8 +62,10 @@ went about 870 m round for 82 m of road, and the phone's route took the legal wa
 ### Where the two routes share the road
 
 `HybridRoute.stretchesFor` walks Google's line in 20 m steps and marks each point more than
-`OFF_M` (15 m) from the open route. At 25 m, a parking aisle 18 m from a street counted as the
-street. A marked run of at least `MIN_RUN_M` (40 m) becomes a stretch. Each stretch is widened
+`OFF_M` (15 m) from the open route, or near it but running the other way (more than 90 degrees
+off). At 25 m, a parking aisle 18 m from a street counted as the street, and a line that turned
+round in the road and came back along the open route's street read as on it, so its U-turn had
+no step. A marked run of at least `MIN_RUN_M` (40 m) becomes a stretch. Each stretch is widened
 by `PAD_M` (90 m) and its ends are kept clear of corners, so the turn off the shared road and
 the turn back onto it fall inside it.
 
@@ -97,7 +99,9 @@ Where Google's line leaves the open route, the steps come from the first of thes
    intersection says "Turn left onto" it, and a gentle bend on a highway with no road leaving
    it says nothing. The tiles carry no exit numbers or signs, so an exit takes them from
    Google's own exit at the same place ("Take exit 4A toward I-5 N: Redding"), along with the
-   side it leaves on. Google's reply has every step at its exact point, even though its short
+   side it leaves on. Where Google gives no side, the side is the one the line first moves 3 m
+   off the highway to, which holds for a lane that runs on beside the highway and for a loop
+   that turns 270 degrees. Google's reply has every step at its exact point, even though its short
    step list does not. Where the tiles miss an exit, Google's is said. A turn the tiles leave
    bare, such as the short middle of a jog through a street grid, takes the street of Google's
    own step at the same corner when that step turns the same way, and a bare slight bend on
@@ -124,8 +128,9 @@ All of this gets `HYBRID_WAIT_MS` (5.5 s). Past that, the route goes out on Goog
 what each stretch has by then: its match if that finished, else names from the tiles already
 read, else bare turns. One slow stretch does not cost the others their names. The open router's
 own route never replaces a stretch, because it is the route through whatever Google went
-around. A route that goes out past the deadline, or with any stretch bare, is marked short of
-names, and the drive asks for it again ([chapter 4](04-navigation.md)).
+around. A route that goes out past the deadline, with any stretch bare, or with a match whose
+road pieces did not come is marked short of names, and the drive asks for it again
+([chapter 4](04-navigation.md)).
 
 ### No wrong street names
 
@@ -152,8 +157,10 @@ matched road pieces (`trace_attributes`) and checks every turn against them (`ch
   name the driver has heard, not the one on the map: a long road that takes the cross street's
   name for its last block still gets "Turn right onto X" at that corner.
 
-If the road pieces do not come back, matched turns go out without street names. The open
-router's turn names get the same check against the pieces under its own line. That request
+If the road pieces do not come back, matched turns have no street names. That stretch takes
+the tiles' names instead when they have any, and the route is marked short of names, so the
+drive asks for it again. The open router's turn names get the same check against the pieces
+under its own line. That request
 gets `OPEN_NAMES_WAIT_MS` (1.5 s), and with no answer its names stand.
 
 ### Joining the pieces
@@ -300,6 +307,33 @@ route runs the same way as the fastest, nothing is said. When it differs, the fa
 already one of the routes. Each row shows its own time and distance. The word is "may" because
 the answer is read from the route, with no toll record behind it.
 
+Google gives no toll price. For a road in Vela's toll file, a route row shows the toll for a car
+in place of "May have tolls". The file holds Ontario's Highway 407 ETR, which is priced by
+the kilometer, with a rate for each of 12 zones that changes with the direction and the hour.
+Vela does not know where one zone ends and the next begins, so it shows a range: the kilometers
+you drive on the road, at the cheapest zone's rate and at the dearest zone's rate for your
+direction and the time you reach the road. The $1 trip toll is in both ends of the range. Without
+a transponder the camera charge of $5.30 per trip is added; "I have a toll transponder" removes
+it. The range is wide in the rush hours and narrow at night, where it reads as one price. With
+"Depart at" or "Arrive by" picked, the toll is for the time you would leave.
+
+The file also holds Quebec's two toll crossings, the A-25 bridge between Montreal and Laval and
+the A-30 bridge over the St. Lawrence. A car pays for each crossing, both ways, however much of
+the bridge it drives. The A-25 costs $4.20 in the weekday peaks (6:01 to 9:00 and 15:01 to
+18:00) and $3.36 at other times. A car with no account is billed by its plate, with a $6.50
+administration fee for each crossing, which the row shows too. The A-30 costs $4.40 at all hours
+and is paid at the booth. An electric vehicle registered in Quebec with a transponder does not
+pay, and a truck pays more.
+
+The file is downloaded, not built into the code. A weekly job reads the 407's published rate
+chart, and each read vouches for the rates on it for 60 more days. A new chart becomes a set of
+rates of its own from the day it takes effect. If the job stops reading the chart, the price
+disappears after those 60 days and the route says "May have tolls" again, so an old price is
+never shown. The bridges publish their rates as PDF files, which the job does not read, so their
+rates are written into the file by hand, each with the last day it is used: 31 January 2027 for
+the A-30, whose rates end then, and 31 May 2027 for the A-25, whose grid changes each 1 June. A
+rate not renewed by then lapses the same way. The roads' lines come from OpenStreetMap.
+
 The open router cannot avoid anything. The FOSSGIS profiles were built without excludable
 classes and a request carrying `exclude=` is rejected whole, so `OSRM_SUPPORTS_EXCLUDE` is
 false and the parameter is never sent.
@@ -372,7 +406,11 @@ and come back along the road just driven, to the turn the car missed. The rerout
 car's own track, the last 300 m it drove, and a route that runs back along it in its first
 400 m turns the car round as surely as a U-turn (`RouteGeometry.goesBack`). The track starts
 where the car last turned round, so after a U-turn of its own the way on back down the road is
-not read as turning round again. Both routers'
+not read as turning round again. A route can also go on ahead and then turn round on its own
+line: a U-turn in the road 600 m on, or right up a side street, a U-turn there and left back
+onto the road the other way. It counts as turning round further on when, in its first 1,500 m,
+50 m or more of it runs back within 15 m of its own earlier line (`RouteGeometry.doublesBack`).
+Both routers'
 routes are tested, the open router's alternates included (`forwardPick`), with the same price
 limit, and ranked: going on first, then turning round further on (round a block, or back from
 the next exit), then turning round where the car is. A route that still turns a moving car
@@ -564,4 +602,5 @@ way you drove". A replayed trip never offers it.
   regions has no offline route.
 - No departure-time planning for driving, walking or cycling. The keyless request has no
   departure field, so "Depart at" and "Arrive by" only shift the arrival clock the chooser
-  works out.
+  works out and the time a toll is priced at. The chooser's time and its departure and arrival
+  windows follow the 12 or 24 hour clock chosen in Settings.

@@ -42,6 +42,36 @@ number and route numbers in the text. Lane arrows and the "Then" tab appear with
 Off route the headline reads "Rerouting". In landscape the banner and the bar are a column on
 the left.
 
+The card leads with where you are going and is laid out the way Google's is, at Google's text
+sizes: green by day and teal at night, and a swiped-ahead step on Google's gray with no "Then"
+tab and no "Preview" line. With Material You colors on, the card takes the wallpaper's colors. It has a large arrow on the left, then the distance, the exit tab
+and shields on a row of their own, and the place in large type. A turn shows the road ("W Covell Blvd", the "Blvd" smaller) and one small line for
+what follows it ("toward Downtown"). "Turn right onto" is not shown; the arrow says it. An exit
+or a ramp shows the exit tab ("4A" in an outlined box with an arrow to the exit's side) and the
+route shields ("5 NORTH"), a street on the sign beside them ("519B J St") and the sign's towns
+in large type, joined as Google joins them ("Sacramento / Reno"), as many as fit on one line. A
+town keeps its whole name ("South Lake Tahoe"). "Take exit 4A toward I 5 S" is not repeated as
+words, since the chips say it. A ramp toward both directions of one route gets one shield with no
+direction, unless the fork just past it picks one, as at exit 4A. A historic
+route such as Historic US 40 gets no shield. Lanes sit on a darker strip across the card's foot.
+The lane arrows are Google's, measured off its card. Every arrow a lane allows is drawn whole from
+the lane's center and they lie over one another, the lit one on top, so a straight-or-right lane
+is a straight arrow with the right arrow's bend coming off its shaft, and a turn looks the same in
+every lane. A short dash under the arrows parts the lanes. In a lane you can use, the arrow for
+the turn lights; a lane with no arrow that way lights nothing, even when the lane data calls it
+usable, as long as some other lane has one. When no lane has an arrow that way, the data left the
+turn's lane unmarked: the usable lane then draws the turn's arrow, lit, beside its own, which is
+the lane the voice names.
+A screen reader hears the whole instruction from the arrow. A roundabout keeps "take the 2nd
+exit onto" above the road. The road is found by its own text in any language; the sign
+destinations need the language's "toward" marker (`TurnCardText`, `NavStrings.signDestination`),
+which English and Romanian have. Other languages, the first and last steps, and a step neither
+rule fits keep the distance row and the sentence.
+
+The "Then" tab names the next step in its short form (`NavStrings.cue`), as Android Auto does:
+"Ramp toward I 80 E" for "Take the ramp on the right toward I 80 East: Sacramento". The arrow
+beside it shows the side.
+
 A ramp, a fork or a keep shows the slight-left or slight-right arrow, the way you go and nothing
 else. A picture with both branches looked like a road sign offering either one. The step list,
 the mini map, the notification and Android Auto take their glyphs from the same table
@@ -94,13 +124,23 @@ many are known by nothing else; "Road numbers first" under Navigation puts the n
 road that has one, for the dedication names ("Pearl Harbor Memorial Expressway") no sign shows,
 and the directions of the next route say the number too. Street words are abbreviated the way a
 sign does it, on the pill, on the turn card and its "then" line and on the car screen; the voice
-says them in full.
+says them in full. The name follows a road that changes it with no turn: the step that enters the
+road carries the change at its place, wherever on the route it was found (the open router's
+steps, or the map tiles on a stretch where Google's line leaves the open route).
 
 A number gets a compass letter when the signs on the way onto the road gave one: "I 80 E" after
-a ramp signed "I 80 East". The letter comes only from sign text in the route steps. A turn onto
-a numbered road at an ordinary junction has no sign in the data, so the number shows alone. It
-is not worked out from the direction of travel, since Interstate 80 East runs north along the
-bay. The direction of travel only chooses between the two when one sign names both.
+a ramp signed "I 80 East". At an ordinary junction there is no sign in the data, so the letter
+comes from Google's own step there ("Turn left onto CA-1 N"): the turn card's shield then reads
+"1 NORTH", as Google's does, and the pill on a stretch known only by its number reads "CA 1 N".
+A road that takes the number with no turn gets the letter from Google's step at that place, or,
+when Google has none there, from Google's name for the road at the destination if the route
+arrives on the same number. With neither, the number shows alone. The letter is not worked out
+from the direction of travel, since Interstate 80 East runs north along the bay. The direction of travel only chooses between
+the two when one sign names both.
+
+Where a route number goes straight on under a new name, as CA 1 does from Crossover Drive onto
+Park Presidio Bypass Drive in San Francisco, there is no step: the card counts down to the next
+real turn and the pill takes the new name, as Google's "Stay on CA-1 N" does.
 
 ### Street callouts
 
@@ -131,7 +171,11 @@ symbol placement on every tick.
 reroute, an added stop, a faster route you accept. When it did not, the white callouts stayed
 hidden after the change for as far as you had already driven.
 
-The street the next turn enters gets a blue callout 30 m in. A ramp, fork or keep whose
+The street the next turn enters gets a blue callout with its tail on the corner. The bubble reaches
+away from the turn, right of the corner for a left and left of it for a right, so it never sits on
+the turn arrow. A light, stop sign or camera on the corner moves the bubble 32 dp on screen along
+the cross street, away from the turn, the same at every zoom; the tail stays on the corner. A
+ramp, fork or keep whose
 instruction names a numbered exit gets a green one `EXIT_CALLOUT_AHEAD_M = 70` m past the
 maneuver point, on the ramp. `ExitLabel.of` finds the number beside an exit word from a
 per-language table. A bare number is usually a route number and never counts. These two never
@@ -147,10 +191,13 @@ nearby lands in one pixel. With under 400 m left there is no bar.
 - Lights and stop signs sit on the track as the map's own glyphs, the light's housing and the
   stop sign's octagon, 16 dp tall. Cameras, level crossings and speed humps are badges beside
   it, so a badge never covers congestion.
+- With "Warn before the speed limit drops" on, a sharp drop in the limit is the new limit's sign
+  beside the track: a red-ring disc in km/h, a black-edged rectangle in mph
+  ([chapter 4](04-navigation.md)).
 - A mark must lie within 40 m of the line, and a plate camera must face the route
   ([chapter 3](03-cameras.md)).
-- Marks within `PIN_MERGE_M = 60` m merge, and the kind that says most wins: camera, crossing,
-  hump, stop sign, light. A plate camera on a signal mast would otherwise hide behind the light.
+- Marks within `PIN_MERGE_M = 60` m merge, and the kind that says most wins: limit drop, camera,
+  crossing, hump, stop sign, light. A plate camera on a signal mast would otherwise hide behind the light.
 
 The bar is portrait only, since in landscape the left side is the chrome column.
 
@@ -167,6 +214,11 @@ merged node sits in the middle of the junction.
   Davis route the route's own signs sat 0 to 8 m from the line and the cross streets' 12 to 25 m.
 - A sign whose road is not known counts within `STOP_NO_BEARING_M = 10` m, between those two
   bands. That covers the live Overpass path, which carries no road, and the bake's empty cases.
+- A sign 5 to 20 m past a junction is the far side's and is not drawn
+  (`RouteProjection.stopsNotFarSide`). Leaving a junction the route runs over the sign for the
+  traffic coming the other way, and after a turn over the one holding the street turned onto,
+  for its traffic coming out. The junction is a corner the route turns at, or the middle of two
+  or more signs within 30 m of each other.
 - The bake reads a sign's road from drivable ways only. A crosswalk through the stop line runs
   along the main road and would make the side street's sign look like yours. A sign on a junction
   node holds the most minor road through it. An all-way stop (`stop=all`), or a sign where two
@@ -179,17 +231,26 @@ They draw from z15.4, just under the camera's 15.5 floor, above the route line.
 Turn arrows (Settings > Navigation, on by default) are short white arrows with a thin dark
 indigo edge drawn inside the blue line through each turn ahead, 30 m before the maneuver point to
 30 m past the corner, from z14, the way Google draws them. They are cut from the line the map
-draws, so they sit on it, and follow a curve within 1.5 m. The arrow is about three quarters of
-the line's width, with a round tail and a plain triangle head whose base runs into the shaft.
-The corner is where the line turns, which for a fork or a ramp is past the point the route puts
-the maneuver at, so the arrow runs on through the split. A continue, a merge and a roundabout's
-entry get none; the step you are on and everything after it has one, and a passed turn's arrow
-goes with the step.
+draws, so they sit on it, and follow a wavy road within half a meter. A corner is rounded into an
+arc of up to 5 m radius, so the arrow curves through the turn the way the car does. The arrow is
+about three quarters of the line's width, with a round tail and a plain triangle head whose base
+runs into the shaft. The corner is where the line turns, which for a fork or a ramp is past the
+point the route puts the maneuver at, so the arrow runs on through the split. A continue, a merge
+and a roundabout's entry get none.
+
+The part of an arrow the car has driven over is not drawn. As the car reaches an arrow its tail
+shortens under the car every frame, through the corner and out the other side, until the head
+goes too; nothing of the arrow is ever behind the car. The two arrows the car can be on (the one
+it is driving through and the next) each have a source of their own, and the cut is a paint
+change on them, never new geometry (SPEC 4.7, Turn arrows).
 
 ### The route line during a drive
 
 The line is as wide as a two-lane street (`ROUTE_REAL_M = 8.5` m), with a dark blue outline of
-`ROUTE_OUTLINE_DP = 1.25` dp a side. It is split into pieces so that no geometry moves per frame:
+`ROUTE_OUTLINE_DP = 1.25` dp a side. Where two roads' centers meet at a junction the line turns
+on a curve that starts 10 m before the corner and ends 10 m after it, a right angle passing
+3.5 m inside the corner, so the arrow on the line goes round the turn the way the car does
+(SPEC 4.8, The geometry drawn). It is split into pieces so that no geometry moves per frame:
 
 ```
 full line     the whole route in gray, uploaded once per route
@@ -240,15 +301,22 @@ By default the arrow is turned by the rate the phone's gyroscope measures (Setti
 > "Turn the arrow with the gyroscope"; off goes back to the line ahead). The line ahead turns
 where its corner is drawn, which can be a second before or after the car turns; the gyroscope
 turns when the car does. The road's direction at the arrow pulls the heading back, slowly in a
-turn and quickly on a straight, which also cancels the gyroscope's drift. Stopped, the gyroscope
-is ignored, since a phone picked up at a light turns too.
+turn and quickly on a straight, which also cancels the gyroscope's drift. Turning into a corner
+there is no pull: the road's direction at the arrow turns about a second after the car, and
+pulling toward it left the arrow behind the car through the turn. Stopped, the gyroscope is
+ignored, since a phone picked up at a light turns too. Out of the turn, the fix's own course
+finishes it when the road goes that way: the road's direction at the arrow is still coming round
+the corner, and a turn begun at a crawl is partly made while the gyroscope is ignored, so
+without it the arrow stops short of the new road for a second or two.
 
 A phone in a wobbly mount twists without the car turning, so two things hold the arrow to the
 road. It can only point where the route goes from a second behind it to a second and a half
 ahead, which on a straight is a couple of degrees either way. And it can only turn as fast as
 the phone is being pushed sideways: a car turning at speed pushes, a mount twisting does not.
 The camera leads the arrow by a third of a second of the measured turn, inside the same limits.
-The nav trace's `gyro_dps` column says which way each frame was drawn.
+The nav trace's `gyro_dps` column says which way each frame was drawn, and `camera_target_deg`
+where the camera was aiming. A trip saved with the trace on keeps that drive's trace, and
+sharing trips from the list sends it with them.
 
 Between fixes the arrow glides along the route, so at a corner a car drives straight through it
 went round the turn for a second or two. With the gyroscope on, the arrow waits at a sharp
@@ -277,7 +345,10 @@ the old one. The new icon replaces the map symbol's image in place, so the map d
 The camera follows the arrow, tilted 55 degrees, with the arrow 72.5 percent down the map. Its zoom
 runs from 18.5 at a standstill to 15.8 at 30 m/s. The bearing eases over 1.6 s for a small error and 0.35 s past 25 degrees, so noise in
 the line does not swing the map. A pinch sets a zoom that holds until a pan or Re-center. The
-camera lets go of the map as soon as a second finger touches it, and a slow pinch zooms.
+camera lets go of the map as soon as a second finger touches it, and a pinch zooms at any speed.
+The zoom gestures are Vela's own (`MapZoomGestures`): the fingers add to a pending zoom the camera
+takes a share of each frame, and a quick lift flings on like a list (SPEC 4.7, Nav camera). With
+"Smooth zoom" off in Settings > Map they are MapLibre's.
 Pinching out flattens the camera, fully by zoom 12.5, and zooming back in past 15 tilts it
 again: tilted at 55 degrees, a view of a whole city reaches the horizon and stalled the map for
 up to a second on a Pixel 4a.

@@ -207,6 +207,13 @@ Small items, one pull request each.
   started offline never picks up the patched style until the process restarts.
 - The first-line shortening measures speech in characters, so a Japanese, Chinese or Hebrew
   line is read as short and keeps its sign tail.
+- Lines the voice cannot prepare. On a Pixel 4a a high voice renders at 1.7 to 2 times the
+  audio's length mid-drive, so a line rendered when it is asked comes that late. Kept phrases
+  (SPEC 9.1) made "Rerouting" play at once and cut the new route's first line on a Davis fixture
+  mock drive from 10.9 s late to 3.9 s; its instruction still renders. Next: a late line picks
+  its distance when it plays; say a line's short form when the full one cannot be ready by the
+  time it is needed, from the voice's measured render speed; and in Settings, suggest a faster
+  voice when the chosen one cannot keep up.
 - The neural voice's phonemizer. espeak, in front of the Piper model, misreads text that is
   not prose: "5:49 PM" came out as "five foot nine". `SpeechText` works around it case by
   case. The fix is a model that normalizes its own input and is fast enough on a Pixel 4a.
@@ -233,9 +240,6 @@ Small items, one pull request each.
 - A resumed drive keeps its stops. After the app is killed mid-drive, the resume offer restores
   the destination, label and mode only: the remaining stops and a saved route's hidden points
   are gone (`NavController.persistNav`).
-- On-street bike lanes. Painted lanes (`cycleway=lane`) are not in the OpenMapTiles schema and
-  need a baked layer, never a per-viewport Overpass query. The painted-roads test under
-  "Richer roads" draws them.
 - Street View: walking can step to a neighbor from a different year (the neighbor graph
   carries no date), higher-zoom tiles on pinch-in, and hiding the pill where there is no
   coverage.
@@ -269,6 +273,70 @@ off the list when it has been.
   been seen on a phone. Not yet ridden: follow a Google two-wheeler route with its tile-named
   turns, and a reroute on one. Not yet timed: a long offline motorcycle trip, which runs without
   the region's shortcuts and may outrun its 10 s.
+- A link or share that lands Vela in another app's task is handed to Vela's own
+  (`MainActivity.handOffToOwnTask`, SPEC 5.6): builds. Not tried: adb cannot start an activity for a
+  result, which is how such an app (Stayfree, Locus Map) starts it. A place-id link (`cid=`)
+  opening its place was checked on the emulator, from a link, an embed with `ll=`, and Vela's own
+  share text.
+- An exit signed on its lane and again on the ramp past it, said once (`foldRepeatedExits`, SPEC
+  4.2): unit-tested, and a captured line through such an exit replayed at the desk gives one exit
+  step and every turn said. Not heard on a drive.
+- A town turn 200 m or more after another has its own line with its distance instead of a "then"
+  on the turn before it, a line that is both the far and the near one keeps its distance, 800 to
+  1,150 feet is said in feet, and a destination 5 m or more off the line has a side (SPEC 4.6,
+  Guidance): unit tests and a recorded drive replayed. Not yet heard on a drive.
+- The zoom gestures and the fling (`MapZoomGestures`) during a drive: a pinch or a one-finger zoom,
+  and its fling, should keep the follow and set the drive's zoom, and a pan's fling should follow
+  the pan that let go of the car. Checked on the browse map only.
+- "Lights and stop signs in directions" on by default, and no stop sign named for a turn into a
+  parking lot or between its aisles, nor a sign with no known road past the corner (SPEC 4.6,
+  Guidance): unit tests only. Not yet heard on a drive into a lot with a sign by its entrance.
+- The road-name pill after a road changes its name partway along a step that a stretch covers
+  (SPEC 4.1, `HybridRoute.stitch`, `withCarried`): stitch tests only. Not yet seen on a drive, and
+  the tiles' rename there was not replayed from the drive's file.
+- The turn bubble beside a light, stop sign or camera on the corner moves 32 dp on screen
+  instead of 20 m along the street (SPEC 4.9, Street callouts): seen on an emulator at a stop
+  sign at stop zoom. Not yet seen at a light on a drive, zoomed in while stopped.
+- A Persian Piper voice, Ganji Adabi (#996, SPEC 9.4): downloaded and loaded on an emulator (909
+  ms), and the Persian test line rendered as 6.3 s of audio in under a second. espeak 1.52's
+  Persian reads Persian digits ("۴۰۰ متر", exit "۱۲") and reads a decimal distance ("۱٫۲") with
+  "virgul". Not yet heard by a native speaker, or on a drive.
+- Three more of Google's lines (SPEC 4.6, Guidance and Pause): a fork said "Keep left", never
+  "Keep slight left"; no lane phrase at a fork most lanes take; and a drive started at a
+  standstill opens "Head northeast on ..." with no "Starting navigation", then says "Continue on
+  ... for ..." 100 to 300 m along when the first turn is at least 1.2 km off. Unit tests only;
+  not yet heard on a drive.
+- A turn said as a "then" gets its own line only when it ends before the corner (SPEC 4.6,
+  Guidance): unit tests; not yet heard on a drive.
+- A paused drive that resumes past turns made during the pause starts from where the car is and
+  says the turn ahead (SPEC 4.6, Pause): a session test; not yet driven.
+
+- A match whose road pieces came back late takes the tiles' street names and marks the route
+  short of names, so a re-check renames it (SPEC 4.2, `StretchNamer`). A stand-in waits for
+  Google's route to stop turning the car round instead of offering it as faster (SPEC 4.6,
+  Rechecks). Unit and session tests only: not yet seen on a drive that starts as the phone
+  leaves Wi-Fi.
+- On a drive, no lane line for a turn made from the one lane at its own edge (SPEC 4.6): unit
+  tests and a mock drive on a 4a; not yet heard on a drive.
+- Lane arrows when no lane has an arrow the way of the turn: the lane the data marks for it
+  draws the turn's arrow, lit, on the card and the car (SPEC 10.2, `laneArrows`). Unit tests and
+  the car's lane bitmap drawn through the app's code; not yet seen on a drive.
+- Stop signs on the far side of a junction are not drawn (SPEC 4.9, `stopsNotFarSide`): the sign
+  for the street a route turns onto and for oncoming traffic. Unit tests on a Davis fixture only.
+
+- The route line curves through junction corners (SPEC 4.8, `roundCorners`), the turn arrows and
+  the corner hold on it: on a Davis fixture mock drive on a 4a the two left turns drew as curves
+  and the arrow went round them. Not yet seen on a real drive: the puck through a tight turn, a
+  corner hold on the curve, and a jog across a median.
+
+- Toll prices from the toll file (#954, from #965; SPEC 4.3): on the API 26 emulator a Vaughan to
+  Markham drive showed "Toll about $8.94 + $5.30 fee" and "$10.00 + $5.30 fee" on its two 407
+  routes (the overnight band, so one price each). Not yet seen: a range at rush hour, the
+  transponder switch on a phone, a run of `tolls.yml` on GitHub (the `tolls` release does not
+  exist until its first run) and whether 407etr.com answers a GitHub runner. The price uses the
+  time now, not a Depart at time. More roads go in as entries in `tools/tolls/roads.json` with a
+  source. The A-25 and A-30 bridges are in it as `crossing` roads with written periods: not yet
+  seen on a phone, and the A-30's period ends 2027-01-31, the A-25's 2027-05-31.
 
 - Louder and Loudest for a voice from the phone's engine (`SystemVoiceBoost`, a
   `LoudnessEnhancer` on Vela's audio session, issue #979; SPEC 9.1): the step-to-gain mapping is
@@ -283,19 +351,9 @@ off the list when it has been.
   with music playing, mute the moment a prompt is asked; seek a replay, change the mode during
   the run-up, and check the voice afterward. Not tried in a car either.
 
-- The arrow and the map keeping up in turns (fix age carried forward, a wider and leading heading
-  chord, a leading camera that keeps its quick ease until it has caught up; SPEC 4.7): measured on
-  a mock turn from a stop on a 4a, not yet on a real drive. A drive with Settings > Diagnostics >
-  the nav trace on, and a recorded trip, would show it against the fixes. The settle back onto the
-  car at a stop and the pull-away fix taken at once (SPEC 4.7) were measured the same way; a real
-  drive's trace would show how far a car's own stops overshoot with the accelerometer helping.
-
-- The gyroscope-turned arrow (`GyroHeading`, on by default; SPEC 4.7): turn direction, return to
-  the road, and holding against an injected shake and a fake turn were checked on the API 26
-  emulator. Not yet on a drive: flip it partway through a drive with the nav trace on and compare
-  corners both ways (`gyro_dps` says which mode drew each frame). The acceleration cap needs a
-  real turn to show it never holds back a real one (the linear acceleration sensor's gravity
-  estimate can soak up a long, steady turn).
+- The settle back onto the car at a stop and the pull-away fix taken at once (SPEC 4.7):
+  measured on a mock turn from a stop on a 4a. A real drive's nav trace would show how far a
+  car's own stops overshoot with the accelerometer helping.
 
 - A paused drive that stays paused (route work in flight canceled, auto-resume only going the
   route's way), the "Continue on" opener for a start while already rolling, a drive off its route
@@ -303,14 +361,8 @@ off the list when it has been.
   past the corner (SPEC 4.6, Pause, Progress and off route): session and engine tests, and a mock
   drive past a corner on a Pixel 4a. Not yet seen on a drive.
 
-- A reroute whose first turn is too near to make shows at once and is swapped quietly once the
-  car is past that turn (`followLate`; SPEC 4.6, Rerouting): `LateTurnSessionTest`, and a mock
-  drive straight past a turn on a Pixel 4a (the route showed when the first answer landed and
-  was updated twice in 2.5 s). Not yet seen leaving a real parking lot.
-
-- Turns placed on the line's corners (`StepFit`; SPEC 4.2, Steps on the line): unit-tested and
-  run over the 46 stored Google lines and over recorded trips offline. Not yet heard on a drive:
-  an arrival through a parking lot, and a ramp's bare turn now said onto its road.
+- Turns placed on the line's corners (`StepFit`; SPEC 4.2, Steps on the line): not yet heard on
+  an arrival through a parking lot, or on a ramp's bare turn now said onto its road.
 
 - The corner hold (`RouteCorners`; SPEC 4.7): checked with mock fixes on a Pixel 4a (straight
   past a left turn, and the turn with no gyroscope signal) and with an injected yaw on the API
@@ -406,17 +458,6 @@ off the list when it has been.
 - A place's address takes Google's when it has a house number and the first fill did not:
   unit-tested. The race between the two fills was not reproduced on the 4a.
 
-- Highway steps on a route named from the tiles (`LineNamer`) come from the link roads: a turn
-  straight onto or off a highway at an intersection says "Turn left onto", an exit is said once
-  where the line leaves the highway and the end of the ramp is a plain turn, curves along a ramp
-  or a highway say nothing, and two turns onto one street within 50 m are one. Checked with the
-  tile step census on the 39 captured Google lines and the Davis I 80 route against Google
-  Maps' steps; not yet heard on a drive.
-- Exits on those routes take Google's exit number, signs and side ("Take exit 4A toward I-5 N:
-  Redding"), and an exit the tiles miss is said where Google has it. Checked on 7 trips kept
-  with Google's replies (16 exits, all said once); not yet heard on a drive, and the phone's
-  reply has not been looked at for the same step fields (only the Mac's).
-
 - Unnamed car parks show their P under the open places layer and Google's dots (issue #935,
   `vela-osm-parking`): seen on the 4a at the reporter's lot; frame rate measured in Shinjuku.
   Not looked at in a city with many unnamed lots at z15 to z16, where clutter would show.
@@ -446,32 +487,27 @@ off the list when it has been.
 - The line at a ramp, fork or keep names the first route on its sign, and a fork toward the
   road the car is on says "to stay on" it (`repeatWithRoute`, `stayOnForks`): unit-tested and
   replayed on a recorded interchange. Not heard on a drive; "stay on" not seen on a real route.
-- A reroute turns down routes that turn the car round (back along its own track, backing up,
-  or set off against it) for one that goes on and costs little more, then for one that turns
-  round further on over one that turns round where the car is, from both routers or from one
-  alone when the open router is out; asks again 3 s later when the route turns a moving car
-  round where it is and nothing better was offered; keeps the last course at a stop unless the
-  track turned off it; and waits 3 s, not 10, after a route the car never joined. Unit-tested,
-  and re-driven on a recorded Davis drive with two missed turns on the 4a: the old code rerouted
-  four times and sat 30 s on a turn-around; the new code rerouted once per missed turn, set
-  Google's turn-around aside both times, and its route matched the road driven. The track
-  starts at the car's last turn-round: on a mock drive on a divided Davis road, the reroute
-  after the car's own U-turn took its route at once, where the uncut track held it 7 s. With the
-  open router off (`openRouterDown`) on the Davis mock drive, Google's alternate that went on
-  led at the first missed turn, and at the second, where Google's one route turned the car
-  round, the re-ask fired and its answer went on (adopted after 4.2 s, no reroute after). Not
-  seen on a real drive. The held-course turn check is unit-tested only.
-- A recorded drive keeps the nav engine's inputs (`N`) and every router answer (`RC`), and a
-  replay feeds those inputs back: checked on the 4a, where the replay went off route and
-  swapped routes in the drive's order. Also on the 4a with a Davis mock drive: a seek to three
-  quarters ran both reroutes silently and played on from 3:00 of 3:54 on the drive's last
-  route; two 10 s GPS gaps left 10 dead-reckoned points, and the replay went through them with
-  no false off-route; a trip recorded before `N` lines replayed its six reroutes in order.
-  Re-drive (`replayLive`) used on the 4a only. Not tried on a real drive's file.
-- A missed exit on I 80 at Davis (mock drive on the 4a): every answer went on to the next exit,
-  none was flagged as turning round, and the reroute was adopted in 1.2 s; missing the next
-  exit too, the second in 1.0 s.
+- The rest of the reroute's turn-round rules: the re-ask 3 s later when every answer turns a
+  moving car round where it is, the 3 s wait after a route the car never joined, the held course
+  at a stop (kept unless the track turned off it), and the open router out (`openRouterDown`).
+  Unit tests and mock drives on the 4a; not seen on a real drive.
+- A route that turns round on its own line (a U-turn in the road ahead, or up a side street to
+  turn round and come back) ranks as turning round further on (`doublesBack`), and a hybrid's
+  U-turn on the open route's street gets its step. Unit-tested and run on a recorded drive's
+  router answers at the desk: both of its bad reroutes would have gone on instead, and no other
+  reroute in 24 recorded trips changed its pick. Re-driven live on the 4a: the open router's
+  side-street loop and Google's two U-turns 660 m on were flagged, and both reroutes took a
+  route that goes on. Not yet seen on a drive.
+- A re-drive (`replayLive`) of a real drive's file on a phone: tried on mock drives on the 4a
+  only. A real drive's `N` lines have been replayed through the engine at a desk.
 
+- TalkBack on the turn card (#851, `TurnCardText`): the arrow's description was read from a UI
+  dump only, not heard. Still unlike Google: the "Then" tab names the next step (Google shows
+  the arrow only), and where Google's card knows more than the step text, Vela shows the text.
+- Settings backup file (#951, `SettingsBackup`): export without places and import with the
+  restart seen on a Pixel 5, a changed setting and one left at its default both restored. Not
+  yet checked: export with places and import on a fresh install (Home, Work, saved routes,
+  recents and the custom font coming across).
 - Data job fixes: the camera bake asks for CSV and tries again, the maxspeed bake skips a
   region with no tagged roads, a failed velamaps.org deploy no longer stops GitHub Pages, and
   the baseline profile run warns instead of failing when it may not open a pull request. Each
@@ -517,19 +553,19 @@ off the list when it has been.
 - A Google place asked for as the place, so the route ends at its entrance point
   (`DestinationPlaces`): checked live on twelve fixture stores, the built request answering the
   same route as the web client's own form. Not seen on a drive.
-- Full traces from the multi-select share (Save to phone, Share full traces): builds. Not tried
-  on a phone.
-- A recheck on the same roads never offered as a faster route (`RouteGeometry.sameRoad`):
-  unit-tested. Not seen on a drive.
 - A bare turn just past a ramp start said as a keep, and a lane clause on a ramp not saying the
   side twice: unit-tested, and a recorded loop ramp replayed says "Keep right". Not heard.
+- A tiles' exit, ramp or keep on the side the line first moves off the road to (`LineNamer`
+  link side): unit-tested with a lane beside the highway and a 270 degree loop, and 10 links on
+  the captured lines moved, none against OSRM. Not seen on a drive.
 - Arrival short of the last turn only after 10 stopped fixes: unit-tested. Not seen on a drive.
-- A fork on an exit ramp kept as its own step instead of folded into the exit: unit-tested with
-  a fork 60 m and 300 m past the exit. Not heard on a drive.
 - A bare exit worded "Take the ramp toward" the road after it, and a next step due at once said
-  with the turn ("Take the ramp, then keep slight left"): unit-tested, and a recorded drive
+  with the turn ("Take the ramp, then keep left"): unit-tested, and a recorded drive
   replayed through the voice went from 30 lines to 27 with none a second apart. Not heard on a
   drive; the replay re-folds the recorded steps rather than a fresh route.
+- The speed limit drop warning (#857): the card, the voice, the road-ahead bar's sign, the obf
+  route's own limits and the sampled limits on an online route. A trip's notes show it as
+  `limit drop:` lines.
 - Street names filling in mid-drive (`RouteHeal`). A simulated drive never re-checks, so it
   needs a real one. A trip's notes show it: a route whose totals line says `namingLate` or
   `bare=1`, then `recheck upgraded route for names`.
@@ -538,15 +574,15 @@ off the list when it has been.
   (`debug.vela.tune.noMatch`), never with a late one.
 - The nudged route line on a street. It was seen on a phone over a parking-lot stretch, where
   Google's line was already near the middle. The totals line says `nudged=<meters>`.
-- Two turns said on one line. Not heard on a phone. Dutch, Swedish and Japanese have no joining
-  line (`NavStrings.thenNext`), and the joined line is not among the lines the voice renders
-  ahead of time (`NavEngine.upcomingPrompts`).
 - The next stop on Android Auto, and the trip's own time beside it. Built, not run on the
   Desktop Head Unit.
 - The car's lane guidance switch (`CarLanes`, #866), in the car's settings and Settings >
   Navigation: on the Desktop Head Unit the car's settings list shows all six rows, the two
   switches follow each other, and a demo drive's ramp step in Davis drew its lane strip with the
   switch on and none with it off. Not yet in a car, where Zoom to the next turn meets it.
+- Short turn text on Android Auto and the phone's "Then" tab (#851, `NavStrings.cue`). Needs a
+  freeway drive with the car screen: the turn card and the "then" strip should show the exit
+  number and the route without being cut off.
 - Side streets' stop signs left off a drive (#805): the bake's road for a sign from drivable ways
   and the most minor road at a junction, and the 10 m limit for a sign with no road. Needs a
   rebaked region driven down a main street, and one drive with no region (the Overpass path).
@@ -591,6 +627,10 @@ off the list when it has been.
   compiled one. The status words need no push.
 - Takeout lists (#767): a real Takeout export, and the import carrying on after Settings is
   left with its outcome on the status card.
+- Thinner residential streets (#862, `RoadWidths`): not seen on a phone. Check the Davis and San
+  Francisco fixtures at the 200 m, 100 m and 50 m scales in each palette, the route line on a
+  residential street from z18 (about 2 dp wider than the street each side), bridges and tunnels,
+  painted roads (`paintedRoads`) inside a minor street, and `scripts/map-fps.sh` before and after.
 - Timed speed limits from `maxspeed:conditional` (#728, Malse-Makker): the parser is
   unit-tested on the Dutch tags and the badge still reads the streamed tiles on a simulated
   drive. Nothing changes on a phone until the maxspeed tiles are rebaked with the tag kept, so
@@ -679,24 +719,12 @@ off the list when it has been.
   showed the count, the regions updated in turn under one card, and a place pack whose delta did
   not fit fell back to the whole file as a row's own Update does. Not seen: Cancel mid-run, or
   a drive started during the run.
-- The transit guidance pane's last card ends with Done (#811): seen on a 4a, a four-leg bus trip stepped to its end, the card's Back and Done, and Done back on the map.
-- An expanded transit route stays expanded across a swipe of the sheet (#812, `TransitExpanded`): seen on a 4a, a bus itinerary expanded, the sheet dropped to its card by its handle and raised again with the legs still open.
 - The transit guidance pane scrolls its legs, and Back and Next keep their height (#853). Not
   seen on a phone: a current walk leg with its steps open, a ride leg with its stops open, the
   list back at the top on each step, large fonts, landscape, and D-pad focus through the list.
-- One Share on the route picker (#814): seen on a 4a, Start and Add stops below, Route options, Share and Close in the header.
-- Saved routes named from a named start (#815): seen on a 4a, a trip from a named start saved under both names by default, and the list row with the start and the end under it; a route from the phone's own position still reads Route to the end.
 - Drawings and custom maps above the satellite imagery (#816): seen on a 4a, a three-point line
   and its area drawn over the photo, and with the Vela look as before. Not seen: the satellite
   turned on with a saved custom map already showing, which goes through the same re-seat.
-- Turn arrows on the route (#804): seen on a 4a in a simulated drive, a white arrow in a dark
-  casing through the right turn onto a cross street and the turns after it, the passed one gone
-  with its step, and after the corner was moved onto the line's own bend, the arrow through a
-  freeway on-ramp bending left with the ramp and the blue turn bubble's tail on the corner;
-  unit-tested on an L-shaped route, a keep-left whose split lies 60 m past the point and a lane
-  change before a corner. Not seen on a phone: a fork found past its point, a lane change
-  smoothed out, a roundabout exit, the switch under Navigation turning them off mid-drive, or
-  the car screen, which has none.
 - Turn arrows cut from the drawn line and redrawn inside it (round tail, plain head, thin indigo
   edge; reports of arrows beside the line and a head that read as stuck on): seen on a 4a in a
   simulated drive, a paused right turn with the arrow inside the line and no seam at the head;
@@ -721,26 +749,10 @@ off the list when it has been.
   found turns dragged off the side of the screen on curving roads): unit-tested
   (`TurnYawTest`). Not seen: a drive where the next turn lies more than 45 degrees off the
   heading with the yaw in full.
-- One accessibility list on a place page instead of two (#832): the chip row above the rating
-  card is gone, the About sections below carry the attributes. Seen on a 4a: a grocery's page,
-  its four accessibility items once, under About.
-- A simulated drive from a chosen start (#835): Start drives the planned line from the start
-  picked in the chooser; a real drive still re-plans from the car when the chosen start is
-  farther than 150 m away. Seen on a 4a: a drive from a grocery 500 m from the dot began in its
-  parking lot, on the 3.1 mi route the chooser showed.
 - Road numbers first (#836, Settings > Navigation, off by default): a numbered road goes by its
   number on the pill, the car's Continue on line and the directions of the next route. Unit-tested (`RoadLabelTest`). Seen on a 4a: with the switch on, a simulated drive's card read
   "Turn left onto CR E6" for West Covell Boulevard with the number's chip beside it; off, a
   boulevard with a number reads by name.
-- One Save and one Share on a place page (#830): both are pills in the action row and the
-  header keeps only the X, as Google lays it out; the Save pill opens the menu the header's
-  bookmark had (quick save, lists, note, icon, name, Home, Work). Seen on a 4a: a grocery's
-  page with the X alone up top, Directions, Start, Call, Save, Share, Website and Street View
-  in the row, the Save menu (Save, Save to list, Set as Home, Set as Work) and the Share menu
-  off their pills.
-- Street words abbreviated everywhere on screen (#837): the pill for every name, the turn card
-  and its "then" line, the car's step and Continue on; the voice keeps the full words. Unit-tested (`RoadNameShortTest`). Seen on a 4a in a simulated drive: "Turn left onto G St" on the
-  then line and "G St" on the pill.
 - The car's speaker button stepping on, alerts only and off (#842): seen on the desktop head
   unit at 1280 by 720 in a simulated drive, the glyph going speaker, bell, crossed speaker and
   back to speaker. Not seen: the phone's own button following a change made in the car, or a
@@ -756,9 +768,6 @@ off the list when it has been.
   seen on a 4a, a web map Street View link handed to Vela opening the viewer on that block. Not
   seen: the `map_action=pano` and `layer=c` links on a phone, a link with a pano id, or the
   kav app itself.
-- A pair of close turns said in a line that ends before the second turn's own (user,
-  2026-10-17): `NavEngineChainTest`. Not seen or heard: a real drive, or a trip export of the
-  reported one, so whether the cut was this or the second turn's queued approach line is open.
 - Offline address search (user, 2026-10-17): the pack's street ids read as 64-bit, and the
   word lists (`OfflineStreetWordsTest`). Seen on a 4a with `debug.vela.tune.offline 1` against
   the Northern California pack: a Davis address typed plain, with its town after a comma, with
@@ -771,8 +780,6 @@ off the list when it has been.
 - Save to phone for a recorded trip (user, 2026-10-18): seen on a 4a, the system save dialog
   opening in Download with the trip's file name, and the full trace (15.9 KB, every line kind)
   landing there for `adb pull`. Not seen: GrapheneOS's own picker on the P9.
-- The Street View window as a 360° button when there is no picture (user, 2026-10-18): seen on
-  a 4a on a saved point, the figure over "360°", and a tap opening the viewer on that block.
 - A 700 ms lead-in on Bluetooth outputs (#802, 300 ms still clipped some lines for one
   reporter): not seen or heard; there is no Bluetooth output on the test rig. Which output the
   reporter uses is unconfirmed.
@@ -796,9 +803,7 @@ off the list when it has been.
   only. Not driven.
 - One APK per chip type, on since 2026-10-22 (`ABI_SPLITS`, #680): not seen yet, a release
   with the five files updated through Obtainium, the F-Droid repo and the in-app updater.
-- Saved drives on from the first screens, deleted after 30 days (`trip_auto_clear`): seen on a
-  4a with a fresh dev copy, the card with both switches on and both set after Continue. Not seen:
-  a drive actually deleted at 30 days (unit test of the rule only).
+- Saved drives deleted after 30 days (`trip_auto_clear`): unit test of the rule only.
 - The destination's side when the router gives none (a drive got "You have arrived" instead of
   the side), and the approach prompt saying that side instead of "ahead" (a drive heard "will be
   ahead", then "is on the right"): unit tests. Not heard on a drive. The 17 other languages'
@@ -826,6 +831,32 @@ off the list when it has been.
   `ShownDistance`): on a Pixel 4a with mock fixes held in Davis and the map over San Francisco,
   coffee's first card and its sheet read 64.5 mi. Not yet checked: Open now, the Distance sort,
   a map dot's sheet, and a search along a route keeping its distance along the route.
+- Bike-share stations on the map (`BikeShareStations`, `BikeShareMapLayer`, SPEC 8): seen on a
+  Pixel through adb, light and dark, in English and Spanish, over Lyon (bikes only: its feed has
+  no dock counts) and over a feed that repeats one dock count under each bike model. Seen in the
+  log: a request a minute with the app on screen, none with the layer off, below z15, in the
+  background or during a simulated drive, and one at once on return. A Google bike rental listing
+  ("Estación de alquiler de bicicletas") opens with no departure board. Central Paris draws
+  Vélib's stations and no operator's parking spots. The box asks for the station systems'
+  stations only (`providerGroups`, SPEC 8): over central Paris at z16, one system and 19 stations
+  in 1.4 KB, where every operator's were 362 in 20.8 KB. On an Android 14 emulator's release
+  build: Lyon and central Paris, OK on a station through the D-pad map target opens it, and a
+  bike route preview keeps the stations. The operator rules sorted all twenty operators in ten
+  city centers' replies (SPEC 8). Not seen: the counts against a station's own display, a feed
+  that sends `numDocksAvailable` and the AMOLED theme.
+- Bike-share stations and stop icons keeping up while the map follows a moving fix (`ViewFetch`):
+  a request that is out is no longer canceled by the next view. Tested in units and on a still
+  phone; not seen on the move, where one run at about 26 km/h had asked for no stations in 2.5
+  minutes.
+- Bike-share trips on the Bike tab, with their stations' counts and guidance on the ride
+  (`BikeShareTripSearch`, `Transitous.planBikeShare`, SPEC 8): seen on a Pixel through adb in
+  Spanish and dark mode. Lyon, Part-Dieu to Vieux Lyon: two Vélov rides above "Your bike" in the
+  Google-style picker, the free bikes at each pickup (amber at one), one trip open at a time, and
+  the opened trip drawn in teal beside the bike route. Earlier, from the transit tab: the bike
+  router's steps, the spoken line for the ride in guidance, Vélib' rides only in central Paris,
+  and no bike-share request with the chip off. Not seen: a feed with dock counts, the guide moving
+  on at the return station with a real fix, the classic panel, English, the light theme, "Use
+  less data" and a D-pad device.
 
 ### Open from the October 2026 audit
 
@@ -878,6 +909,9 @@ Found reading everything since 0.4.1912 and not fixed yet.
   along a border. The asset lists every state, so `scripts/check-location.sh` would exclude it
   like `region_polys.json`. On hold.
 
+- Short turn text (`NavStrings.cue`) in the other languages. English has its own; the rest show
+  the spoken form, the full sentence without the secondary sign destinations. Each language
+  needs its ramp and exit heads, checked by someone who reads it.
 - Both-mode twins across scripts. With place icons set to Both, the twin pass compares
   Google's English names with the archive's local names. Over Tokyo on an English phone 38%
   link (65% under `hl=ja`), so open icons draw beside their Google twin. Options: run the
@@ -935,6 +969,50 @@ Found reading everything since 0.4.1912 and not fixed yet.
   through sparse country can be compared before one is taken. The places come from the
   downloaded place pack or the open places tiles, so it works offline; the gap is measured
   along the line. Not started.
+- Cross streets and landmarks in directions, after the light and stop-sign cues: "Go past
+  University Avenue and turn right onto B Street" where the street just before the turn is an
+  easy wrong turn, and "Take your next right" when the turn is the next one on that side. Both
+  need the side streets between the car and the turn, which a route's steps do not carry; they
+  would be counted from the region's roads on the phone. Landmarks ("after the McDonald's") from
+  the place packs need to know a place stands at the corner and is seen from the road, and a
+  wrong one is worse than none. Not started.
+- Bike-share coverage past Transitous. The stations layer shows what Transitous carries: 428
+  rental providers on 2026-10-22, most in France, Norway, Germany and Switzerland. Capital
+  Bikeshare is listed and returned no stations in DC. A missing system is one entry in
+  Transitous's `feeds/<country>.json` (`"spec": "gbfs"`). Wider coverage means reading each
+  operator's GBFS directly (1,264 systems in MobilityData's catalog), which needs a bake of each
+  system's area. The CityBikes API (300 requests an hour, attribution required) is the last
+  resort. Not started.
+- Traffic controls, speed cameras, Flock cameras, transit lines and the satellite depth check
+  still cancel their request for each new view, so while the map follows a moving fix a reply
+  slower than the second between views never lands. They can ask through `ViewFetch` as the
+  stop icons and bike-share stations do.
+- Bike share in directions, the stations on the way. Bike-share trips are on the Bike tab
+  with their stations' counts and guidance on the ride (SPEC 8, Bike share in directions), and
+  the counts are the ones fetched with the trip. Still to do: a check of both stations on the
+  way that offers the nearest other one when the pickup runs out of bikes or the return fills. Most feeds on the
+  public instance give no dock counts (none for Lyon, Paris, Bordeaux, Berlin, Montreal or
+  Brussels on 2026-11-04), so the return check works only where one does. Not started.
+- Bike share on a trip with stops. Such a trip gets no bike-share trip today, only a line saying
+  so: the planner's `via` takes up to two transit stop ids and no coordinate. One plan per stretch
+  (start to the first stop, then on from each stop at the time the last stretch arrives), joined
+  into one trip, would give it: the bike goes back to a station near each stop and another is
+  taken after it. One more request per stop. Not started.
+- A bike lanes layer, and bike routes that show their lanes. The map draws separate cycleways
+  only (`vela-bikeroutes`, OSM `highway=cycleway`). Lanes and tracks along a road (`cycleway`,
+  `cycleway:left`, `cycleway:right` or `cycleway:both` set to `lane`, `track` or
+  `shared_lane`), bicycle streets (`bicycle_road`, `cyclestreet`) and signed routes
+  (`route=bicycle` relations) are not in the OpenMapTiles schema. They need a baked layer per
+  region, never a per-viewport Overpass query: a bake like the painted-roads one under "Richer
+  roads", streamed through `StreamedPmtiles`, part of a region download, behind a Layers switch.
+  Routing already prefers lanes: the on-phone bicycle profile and Valhalla at `use_roads` 0.1
+  read the same OSM tags. Two gaps remain. The fastest fallback (`routed-bike`, Google's bike
+  alternates) ignores lanes, and the route chooser never says how much of a route has one.
+  Valhalla's `trace_attributes`, which `ValhallaRouter` already calls for map matching, returns
+  `edge.cycle_lane` (none, shared, dedicated, separated) for each edge. A 2.6 km San Francisco
+  trip came back 10% separated path, 52% painted lane, 3% shared lane and 36% plain road. That
+  split goes on each bike route card and can color the line; offline, the baked layer gives
+  it. Not started.
 
 ## Big bets
 

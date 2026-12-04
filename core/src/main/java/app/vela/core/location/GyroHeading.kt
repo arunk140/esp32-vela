@@ -14,9 +14,13 @@ import kotlin.math.exp
  * A complementary filter: the gyroscope carries the heading over short spans and the reference
  * pulls it back over longer ones, which also cancels the gyroscope's slow drift. While the car is
  * turning ([TURNING_DPS]) the reference's pull is weak ([TAU_TURNING_S]), since the road ahead
- * bends where the line's corner is, not where the car turns; on a straight it is quick
+ * bends where the line's corner is, not where the car turns, and turning toward a corner the
+ * envelope opens to ([OPEN_DEG]) with the acceleration known there is none; on a straight it is quick
  * ([TAU_STRAIGHT_S]). Stopped, a phone picked up at a light turns too, so the gyroscope is ignored
  * and the heading follows the reference. It never strays more than [MAX_OFF_DEG] from it.
+ *
+ * Out of a turn (the car no longer turning), a fresh fix's course that the road also takes pulls
+ * the heading onto it ([TAU_COURSE_S]): the reference at the arrow trails the car round a corner.
  *
  * It also stays within the route's envelope: the range of directions the route takes from a little
  * behind the arrow to a little ahead, as signed offsets from the reference, plus [ENV_SLACK_DEG].
@@ -44,7 +48,8 @@ class GyroHeading {
 
     /** One frame of [dt] seconds: the gyroscope's yaw rate (null when none is arriving), the
      *  reference bearing, the car's speed, and the route's envelope as signed degrees from the
-     *  reference ([envLoDeg] at most 0, [envHiDeg] at least 0). Returns the new heading. */
+     *  reference ([envLoDeg] at most 0, [envHiDeg] at least 0). [courseDeg] is a fresh fix's
+     *  course at speed, or null. Returns the new heading. */
     fun update(
         dt: Double,
         yawRateDps: Double?,
@@ -53,6 +58,7 @@ class GyroHeading {
         envLoDeg: Double = -MAX_OFF_DEG,
         envHiDeg: Double = MAX_OFF_DEG,
         capDps: Double? = null,
+        courseDeg: Double? = null,
     ): Double {
         if (heading.isNaN() || dt <= 0.0) {
             if (heading.isNaN()) { heading = norm(referenceDeg); lastReference = referenceDeg }
@@ -66,13 +72,32 @@ class GyroHeading {
         val refRate = if (lastReference.isNaN()) 0.0 else delta(lastReference, referenceDeg) / dt
         lastReference = referenceDeg
         var h = heading + rate * dt
+        // Turning toward the side the envelope opens, with the acceleration known (so a wobble is
+        // already clipped), the gyroscope alone carries the heading. The road's bearing at the
+        // arrow turns about a second after the car does, and pulling toward it left the arrow 15
+        // to 25 degrees behind the car, to swing the rest once past the corner.
+        val intoCorner = moving && capDps != null &&
+            ((rate >= TURNING_DPS && envHiDeg >= OPEN_DEG) || (rate <= -TURNING_DPS && envLoDeg <= -OPEN_DEG))
         val tau = when {
             !moving || yawRateDps == null -> TAU_STOPPED_S
+            intoCorner -> Double.POSITIVE_INFINITY
             abs(rate) >= TURNING_DPS || abs(refRate) >= TURNING_DPS -> TAU_TURNING_S
             else -> TAU_STRAIGHT_S
         }
-        val off = delta(h, referenceDeg)
-        h += off * (1.0 - exp(-dt / tau))
+        // OUT OF THE TURN: the car is no longer turning, so the fix's course ([courseDeg]) is where
+        // it points, and the arrow settles on it when the road goes that way. The reference at the
+        // arrow trails the car round the corner, and left alone the arrow waited for it.
+        var target = referenceDeg
+        var pull = tau
+        if (courseDeg != null && moving && yawRateDps != null && abs(rate) < TURNING_DPS) {
+            val cd = delta(referenceDeg, courseDeg)
+            if (cd >= lowEdge(envLoDeg) && cd <= highEdge(envHiDeg) && abs(delta(h, courseDeg)) > COURSE_SETTLE_DEG) {
+                target = courseDeg
+                pull = TAU_COURSE_S
+            }
+        }
+        val off = delta(h, target)
+        if (pull.isFinite()) h += off * (1.0 - exp(-dt / pull))
         val rel = delta(referenceDeg, h)
         val clamped = rel.coerceIn(lowEdge(envLoDeg), highEdge(envHiDeg))
         if (clamped != rel) h = referenceDeg + clamped
@@ -95,7 +120,13 @@ class GyroHeading {
         const val TAU_TURNING_S = 3.0
         const val TAU_STRAIGHT_S = 1.0
         const val TAU_STOPPED_S = 0.4
+        /** The pull toward the fix's course once a turn is over ([update]'s courseDeg). */
+        const val TAU_COURSE_S = 0.6
+        /** A course this close to the heading is noise, not a turn left to finish. */
+        const val COURSE_SETTLE_DEG = 4.0
         const val MAX_OFF_DEG = 75.0
+        /** An envelope edge this far from the reference is a corner, not a straight's wiggle. */
+        const val OPEN_DEG = 15.0
         /** Room past the route's envelope, for a road's own wiggle between samples. */
         const val ENV_SLACK_DEG = 2.5
         /** The yaw rate's low-pass: a car's turn builds over a second or more, a mount's wobble

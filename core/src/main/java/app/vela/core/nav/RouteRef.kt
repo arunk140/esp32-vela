@@ -44,6 +44,11 @@ fun parseRouteRef(label: String): RouteRef {
     return RouteRef(type, number, dir, t)
 }
 
+/** True for a historic route's ref ("US 40 Hist", "Historic US 66"): the old road is not signed
+ *  as the route today, so the turn card draws no shield for it, as Google's card draws none. */
+fun isHistoricRef(label: String): Boolean = HISTORIC.containsMatchIn(label)
+private val HISTORIC = Regex("""\bHist(oric)?\b""", RegexOption.IGNORE_CASE)
+
 /** The route a sign part, a ref or a road name names, as (family, number): ("I", "5") for
  *  "I 80 West", "I-80" or "Interstate 80"; ("US", "50"); ("S", "99") for a state or provincial
  *  route ("CA 99", "SR 520", "Highway 1"). Null for a place name or a street ("NE 8th Street"). */
@@ -139,6 +144,13 @@ fun roadLabel(name: String?, ref: String?, heading: String? = null): String? {
     return if (restatesRef(n, r)) numbered(r, h ?: CARDINALS[n.substringAfterLast(' ').lowercase()]) else n
 }
 
+/** One part of a guide sign with its compass word as a letter: "US 50 West" -> "US 50 W". A
+ *  place name stays whole, even one that ends in a compass word ("Sacramento North"). */
+fun signRef(part: String): String {
+    val (route, letter) = splitHeading(part.trim())
+    return if (route != null && letter != null) "$route $letter" else part
+}
+
 /** "I 80 East" as the route "I 80" and the letter "E"; anything else unchanged, with no letter. */
 private fun splitHeading(ref: String?): Pair<String?, String?> {
     if (ref == null) return null to null
@@ -214,14 +226,16 @@ fun signedHeading(maneuvers: List<app.vela.core.model.Maneuver>, k: Int, ref: St
 
 /**
  * The label of the road being driven: `maneuvers[stepIndex]` is the next maneuver and
- * [toNextM] the distance to it. The leg's road, following its silent renames. On an unnamed
+ * [toNextM] the distance to it. The leg's road, following its silent renames. A number takes the
+ * letter a sign gave ([signedHeading]), else the one Google's step gave (`Maneuver.refHeading`). On an unnamed
  * stretch such as a ramp, with [orNext], the road the next maneuver enters; else null.
  */
 fun roadLabelAt(maneuvers: List<app.vela.core.model.Maneuver>, stepIndex: Int, toNextM: Double, orNext: Boolean = false): String? {
     maneuvers.getOrNull(stepIndex - 1)?.let { m ->
         val (name, ref) = m.roadAt(m.distanceMeters - toNextM)
-        roadLabel(name, ref, ref?.let { signedHeading(maneuvers, stepIndex - 1, it) })?.let { return it }
+        val google = m.shieldRefAt(m.distanceMeters - toNextM)?.let { parseRouteRef(it).direction }
+        roadLabel(name, ref, ref?.let { signedHeading(maneuvers, stepIndex - 1, it) ?: google })?.let { return it }
     }
     if (!orNext) return null
-    return maneuvers.getOrNull(stepIndex)?.let { next -> roadLabel(next.road, next.ref, next.ref?.let { signedHeading(maneuvers, stepIndex, it) }) }
+    return maneuvers.getOrNull(stepIndex)?.let { next -> roadLabel(next.road, next.ref, next.ref?.let { signedHeading(maneuvers, stepIndex, it) ?: next.refHeading }) }
 }

@@ -576,11 +576,16 @@ class GoogleMapsDataSource @Inject constructor(
             val regionPost = listOfNotNull(str("state"), str("postcode")).joinToString(" ").ifBlank { null }
             val addressLine = listOfNotNull(street, city, regionPost).joinToString(", ")
                 .ifBlank { (root["display_name"] as? JsonPrimitive)?.content }
+            // The house the lookup matched, for the arrival's side when the point is on the road.
+            val matched = runCatching {
+                LatLng((root["lat"] as JsonPrimitive).content.toDouble(), (root["lon"] as JsonPrimitive).content.toDouble())
+            }.getOrNull()
             Place(
                 id = "pin:${location.lat},${location.lng}",
                 name = street ?: city ?: "Dropped pin",
                 location = location,
                 address = addressLine,
+                addressAt = matched?.takeIf { str("house_number") != null && it.distanceTo(location) in ADDRESS_AT_MIN_M..ADDRESS_AT_MAX_M },
             )
         }.getOrNull()
     }
@@ -1079,7 +1084,10 @@ class GoogleMapsDataSource @Inject constructor(
         val turnsNow: (Route) -> Boolean = { r ->
             departBearingDeg != null && (RouteGeometry.startsAgainst(r.polyline, departBearingDeg) || RouteGeometry.startsBehind(r.polyline, departBearingDeg))
         }
-        val turnsBack: (Route) -> Boolean = { r -> turnsNow(r) || RouteGeometry.goesBack(r.polyline, behind) }
+        val turnsBack: (Route) -> Boolean = { r ->
+            turnsNow(r) || RouteGeometry.goesBack(r.polyline, behind) ||
+                RouteGeometry.doublesBack(r.polyline, r.legs.firstOrNull()?.distanceMeters ?: Double.MAX_VALUE)
+        }
         val judged = departBearingDeg != null || behind.size >= 2
         val turnRank = { r: Route -> RouteGeometry.turnRank(r, turnsBack, turnsNow) }
         fun turnFlags(r: Route): List<String> = when (if (judged) turnRank(r) else 0) { 0 -> emptyList(); 2 -> listOf("back"); else -> listOf("back", "later") }
@@ -1518,14 +1526,16 @@ class GoogleMapsDataSource @Inject constructor(
                     "stretches=${hybridStretches.size}",
                     "stretchM=${hybridStretches.sumOf { it.toM - it.fromM }.toInt()}",
                     "matched=${stretchSource[0]}", "tiled=${stretchSource[1]}", "bare=${stretchSource[2]}", "lanes=${stretchSource[3]}",
+                    "unchecked=${stretchNames[3]}".takeIf { stretchNames[3] > 0 },
                     "naming=${System.currentTimeMillis() - tHybrid}ms",
                     "nudged=${nudgedM.get()}m".takeIf { nudgedM.get() > 0 },
                     "namingLate".takeIf { !namedInTime },
                     "urgent".takeIf { urgent },
                     banCheck?.second?.note(),
                 ).joinToString(";"),
-                // A stretch that went out bare is asked for again during the drive (RouteHeal).
-                namesShort = !namedInTime || stretchSource[2] > 0,
+                // A stretch that went out bare is asked for again during the drive (RouteHeal), and
+                // so is a match whose road pieces did not come: its turns carry no names either.
+                namesShort = !namedInTime || stretchSource[2] > 0 || stretchNames[3] > 0,
             )?.let { h -> banCheck?.second?.kept?.let { app.vela.core.data.naming.TurnBans.mark(h, it) } ?: h }
             if (hybridStretches.isNotEmpty()) runCatching {
                 android.util.Log.i("VelaDirections", "google line: ${hybridStretches.size} stretch(es) off the open route, " +
@@ -2042,7 +2052,9 @@ class GoogleMapsDataSource @Inject constructor(
                 )
             },
         )
-        return calibrated.copy(
+        // Google's steps sign the route numbers with their direction ("Turn left onto CA-1 N"),
+        // which the open router's steps lack: a step on the same road takes it (HybridRoute.headRoute).
+        return app.vela.core.data.naming.HybridRoute.headRoute(calibrated, g.stepNames).copy(
             durationInTrafficSeconds = calibrated.durationSeconds * factor,
             // Google's per-leg times belong to its course too, stretched like its typical.
             legTimes = if (sameCourse && g.legTimes.isNotEmpty()) g.legTimes.map {
@@ -2109,6 +2121,13 @@ class GoogleMapsDataSource @Inject constructor(
         if (polyline.size < 2 || maneuvers.size < 2) return null
         val dist = legs.sumOf { it.distanceMeters }
         val dur = legs.sumOf { it.durationSeconds }
+        // Each leg's limits, moved along by the line length of the legs before it.
+        var legStartM = 0.0
+        val limitSpans = legs.flatMap { leg ->
+            val at = legStartM
+            legStartM += app.vela.core.nav.RouteProjection.cumulative(leg.polyline).lastOrNull() ?: 0.0
+            leg.limitSpans.map { it.copy(startMeters = it.startMeters + at) }
+        }
         return Route(
             polyline = polyline,
             legs = listOf(app.vela.core.model.RouteLeg(dist, dur, null, maneuvers)),
@@ -2119,6 +2138,7 @@ class GoogleMapsDataSource @Inject constructor(
             summary = legs.firstOrNull()?.summary,
             offline = true,
             source = legs.firstOrNull()?.source ?: RouteSource.UNKNOWN,
+            limitSpans = limitSpans,
         )
     }
 
@@ -2529,6 +2549,10 @@ class GoogleMapsDataSource @Inject constructor(
         private const val SPUR_TURN_NEAR_M = 150.0
     private const val SNAP_LENGTH_SLACK = 1.05
         private const val SNAP_LENGTH_SLACK_M = 400.0
+        /** A looked-up house counts as where an address stands from this far off the point... */
+        const val ADDRESS_AT_MIN_M = 5.0
+        /** ...to this far: further, the lookup matched another house. */
+        const val ADDRESS_AT_MAX_M = 150.0
         const val SNAP_REACH_M = 500.0 // the snapped route's last point must be within this of the destination
         const val MAX_ROUTES = 4       // primary + up to 3 alternates in the picker
         // Radii (m) to probe out toward the street when the geocode is set-back from it. Two rings

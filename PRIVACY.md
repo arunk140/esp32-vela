@@ -50,11 +50,11 @@ logged-out browser's. They are not tied to an account.
 | **google.com/maps/vt** (traffic layer) | "Live traffic overlay" on (Settings > Map, off by default) | your IP, the tile coordinates in view |
 | **mt1.google.com** (satellite close-ups) | satellite view, zoomed in past where Esri has imagery | your IP, tile coordinates |
 | **maps.app.goo.gl** | opening a shared short Google Maps link | your IP and that link. No cookies |
-| **OpenFreeMap** | viewing the map; starting a drive with "Save the map along the route" on (Settings > Offline maps, on by default); while a paired nav device is on its minimal display (the streets around you, unless a downloaded region covers them) | your IP, which map tiles you pan over or drive through; for a saved drive, the tiles along its route, all at once |
+| **OpenFreeMap** | viewing the map; starting a drive with "Save the map along the route" on (Settings > Offline maps, on by default); a voice search with Vela's own speech recognizer; while a paired nav device is on its minimal display (the streets around you, unless a downloaded region covers them) | your IP, which map tiles you pan over; for a drive, the tiles along its route, all at once; for a voice search, the street tiles within about 3 km of the map's center |
 | **Esri World Imagery** | satellite view (off by default) | your IP, tile coordinates, and the view's bounds (to label the imagery date) |
 | **Photon** (komoot's OpenStreetMap geocoder) | typing text that starts with a house number, and every search with "Use Vela without Google" on | your IP, the typed text, a bias point (the map center or your position) |
 | **OSM Nominatim** | long-pressing to drop a pin, tapping a house number, a building or an unnamed icon | your IP, that one coordinate |
-| **Transitous** (open transit data) | transit stops at street zoom, colored rail lines while "Highlight transit lines" is on, every departure board (refreshed every 30 s while open), the real path of a transit trip you expand, and transit directions when Google is off or has only a walk for the trip | your IP, the map area, a stop's id or coordinate, the trip's two stops, or a transit trip's start and destination |
+| **Transitous** (open transit data) | transit stops at street zoom, colored rail lines while "Highlight transit lines" is on, bike-share stations at street zoom while "Bike share" is on (refreshed every minute while Vela is on screen), every departure board (refreshed every 30 s while open), the real path of a transit trip you expand, transit directions when Google is off or has only a walk for the trip, and each bike route leaving now while the "Bike share" chip is on in the Bike tab | your IP, the map area, a stop's id or coordinate, the trip's two stops, or a transit trip's start and destination. For bike-share trips, the trip's start and end and the area around them |
 | **AWS** (terrain tiles) | hillshade relief | your IP, tile coordinates |
 | **FOSSGIS OSRM** | every route you plan and every reroute | your IP, the start, end and stop coordinates, and during a reroute your position and heading. For a search along a route, your position, points on the route and the places it found, to price the minutes each place adds. Its turn instructions are used wherever its roads match the route. Where Google's route turns at a junction OSRM's route leaves another way, two points 40 m either side of that turn, to check the turn is allowed |
 | **FOSSGIS Valhalla** | a driving route where Google's path and OSRM's differ; a drive with an Avoid switch on when Google gives no route and no downloaded region does; bike routes with "Bike routes prefer bike lanes and quiet streets" on (the default) and no downloaded region; every trip on the Motorcycle tab, asked at the same time as Google | your IP. For a drive, the coordinates along the stretches that differ, to get their street names, or the start and end of an avoiding drive, and two points either side of a turn OSRM finds banned. For a bike route or a motorcycle drive, the start, end and stops. For a GPX track you open, the track's points, once per app session, to match it to the roads |
@@ -63,6 +63,7 @@ logged-out browser's. They are not tied to an account.
 | **raw.githubusercontent.com, api.github.com, GitHub Pages** | at launch (settings file, map fonts), about once a day for the update check, once after an update for the What's new notes | your IP. A plain file download |
 | **velamaps.org** (Cloudflare Pages) | at launch, only when GitHub does not answer for the settings file | your IP. A plain file download, the same for everyone |
 | **GitHub release files** | downloading regions, voices and app updates, and streaming the place, building and house-number layers as you browse | your IP, and which file or byte range is fetched, which implies your rough map area |
+| **GitHub release files** (toll prices) | at launch, a small manifest, and the toll file when it has a newer version | your IP. The file is the same for everyone |
 | **GitHub release files** (UK fuel prices) | a gas station in the UK shows up in your results or on a place page without a price; at most every 3 hours after that | your IP. The file is the same one nationwide for everyone, so it says only that you looked at a UK gas station |
 
 None of these receives a Google account, a name, a device id or your contacts.
@@ -146,6 +147,8 @@ Some of Google's data is only served to a real browser engine. For these Vela lo
   request both came back without them.
 - **Transit directions**, and a run's stop list when the open transit data has none.
 - **Departure boards** where Transitous has no coverage for the stop.
+- **A shared place link that names only Google's place id** (`maps?cid=`), opened in Vela: the
+  page says where the place is.
 
 Settings > Performance > "Load all photos and reviews" (off by default) makes every place you
 open walk its whole gallery and up to 50 reviews, which means more page loads.

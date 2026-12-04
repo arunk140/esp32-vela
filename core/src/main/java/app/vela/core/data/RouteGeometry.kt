@@ -51,13 +51,22 @@ object RouteGeometry {
     // Max gap (m) between an exit ramp and a following fork/merge for them to count as ONE exit complex
     // (consolidateExits). Generous enough for a long ramp, short enough that a genuine km-away fork isn't folded.
     private const val EXIT_COMPLEX_GAP_M = 500.0
-    // Traffic-light landmark guidance (enrichWithLights): a light must be within this far BEFORE the turn (a
-    // block or two — "pass the light, then turn"), and within this far of the driven line to count as on-route.
-    private const val LIGHT_APPROACH_M = 400.0
+    // Traffic-light landmark guidance (enrichWithLights): lights are marked this far back from the turn, the
+    // furthest out a cue is spoken (NavEngine.LIGHT_SPEAK_MAX_M), and must be within LIGHT_SNAP_M of the driven
+    // line to count as on-route.
+    internal const val LIGHT_APPROACH_M = 800.0
     private const val LIGHT_SNAP_M = 25.0
     // One physical junction is often several OSM nodes (one traffic_signals node per approach/carriageway,
     // ~15-30 m apart) — cluster matched signals within this radius so we count INTERSECTIONS, not nodes.
     private const val LIGHT_CLUSTER_M = 30.0
+    // A stop sign the route stops at this far before a turn, or this far past it (a sign on the
+    // junction's own node lands either side of the vertex), is the turn's own: a stop line sits
+    // a few meters to a lane's width short of the junction's middle.
+    internal const val STOP_AT_TURN_M = 30.0
+    internal const val STOP_PAST_TURN_M = 5.0
+    /** A sign with no known road counts past the turn only this far: on the junction's own node.
+     *  Further on it can as well hold the street or the lot the car turns into. */
+    internal const val STOP_NO_ROAD_PAST_M = 1.5
     private val json = Json { ignoreUnknownKeys = true }
 
     /** The FOSSGIS OSRM backend for each mode. Transit has none → null geometry. */
@@ -128,7 +137,8 @@ object RouteGeometry {
             m.copy(location = pointAlong(polyline, frac))
         }
         val legs = route.legs.mapIndexed { i, leg -> if (i == 0) leg.copy(maneuvers = placed) else leg }
-        return route.copy(polyline = polyline, legs = legs)
+        // Limit spans are meters along the old line; the drive samples the new one instead.
+        return route.copy(polyline = polyline, legs = legs, limitSpans = emptyList())
     }
 
     private fun pointAlong(poly: List<LatLng>, frac: Double): LatLng {
@@ -408,7 +418,10 @@ object RouteGeometry {
             // enter step and an exit step), so it is filled in a pass over the raw step objects
             // rather than inside osrmStep, which only ever sees one.
             val geoms = roundaboutGeometries(steps)
-            steps.mapIndexedNotNull { i, s -> osrmStep(s, geoms[i])?.let { m -> geoms[i]?.let { m.copy(roundabout = it) } ?: m } }
+            steps.mapIndexedNotNull { i, s ->
+                val prevRef = steps.getOrNull(i - 1)?.get("ref")?.jsonPrimitive?.contentOrNull
+                osrmStep(s, geoms[i], prevRef)?.let { m -> geoms[i]?.let { m.copy(roundabout = it) } ?: m }
+            }
         }
         // A multi-waypoint (via) route splits into legs, inserting a spurious "arrive"+"depart" at
         // each via. Drop those so it reads as one continuous trip — keep only the first DEPART and
@@ -432,7 +445,7 @@ object RouteGeometry {
                 maneuvers += prev.copy(distanceMeters = prev.distanceMeters + m.distanceMeters, durationSeconds = prev.durationSeconds + m.durationSeconds)
             }
         }
-        val consolidated = stayOnForks(foldTurnLanes(poly, rampTurns(foldSameRoadMerges(foldRenames(consolidateExits(bentRenames(poly, maneuvers)))))))
+        val consolidated = exitTowardNext(stayOnForks(foldTurnLanes(poly, rampTurns(foldSameRoadMerges(foldRenames(consolidateExits(bentRenames(poly, maneuvers))))))))
         maneuvers.clear(); maneuvers.addAll(consolidated)
         if (maneuvers.size < 2) return null
         return Route(
@@ -486,11 +499,76 @@ object RouteGeometry {
         val out = ArrayList<Maneuver>(list.size)
         var i = 0
         while (i < list.size) {
-            val one = list.getOrNull(i + 1)?.let { turnLane(poly, cum, list[i], along[i], it, along[i + 1]) }
-            if (one != null) { out += one; i += 2 } else { out += list[i]; i++ }
+            val b = list.getOrNull(i + 1)
+            val one = b?.let { turnLane(poly, cum, list[i], along[i], it, along[i + 1]) }
+            if (one != null) { out += one; i += 2; continue }
+            val split = if (out.isEmpty()) null else b?.let { splitTurn(poly, cum, list[i], along[i], it, along[i + 1]) }
+            if (split != null) {
+                // The pair becomes one turn at the second step, where the street begins: the step
+                // before it runs on over the connector.
+                val a = list[i]
+                val prev = out.removeAt(out.lastIndex)
+                out += prev.copy(distanceMeters = prev.distanceMeters + a.distanceMeters, durationSeconds = prev.durationSeconds + a.durationSeconds)
+                out += split; i += 2; continue
+            }
+            out += list[i]; i++
         }
         return out
     }
+
+    /**
+     * One turn the map splits in two at a curving connector, where a [turnLane] fold does not
+     * apply: an unnamed step that leaves the road straight ("Continue"), or a turn onto the
+     * connector (unnamed, or named as the next step's road), then the turn or straight onto the
+     * street. Russell Boulevard to B
+     * Street in Davis bends 77 degrees over 80 m of connector, and came out as "Continue" and
+     * "Continue onto B Street", or as "Turn right onto B Street" twice 48 m apart, where Google
+     * says "Turn right onto B St" once. Only when the first step runs at most [TURN_LANE_MAX_M] and
+     * bends the line at most [TURN_LANE_PEEL_DEG], the line turns [TURN_LANE_MIN_DEG] to
+     * [TURN_LANE_MAX_DEG] across both, and any turn the steps name is to that side.
+     */
+    private fun splitTurn(poly: List<LatLng>, cum: DoubleArray, a: Maneuver, atA: Double, b: Maneuver, atB: Double): Maneuver? {
+        val road = (b.road ?: b.ref)?.takeIf { it.isNotBlank() } ?: return null
+        val aRoad = (a.road ?: a.ref)?.takeIf { it.isNotBlank() }
+        val straight = setOf(ManeuverType.STRAIGHT, ManeuverType.CONTINUE)
+        val firstStraight = a.type in straight && aRoad == null
+        val firstTurn = a.type in RIGHT_TURNS + LEFT_TURNS && (aRoad == null || aRoad.equals(road, ignoreCase = true))
+        if (!firstStraight && !firstTurn) return null
+        if (b.type !in RIGHT_TURNS + LEFT_TURNS + straight || a.renames.isNotEmpty()) return null
+        // The way out is read past the curve's end: the second step can start mid-curve (B Street
+        // at 693 m of a bend that ends at 735 m), where the next 30 m still turn.
+        val outFrom = atB + minOf(TURN_LANE_LOOK_M, b.distanceMeters / 2)
+        val outTo = atB + minOf(2 * TURN_LANE_LOOK_M, b.distanceMeters - 3.0)
+        if (a.distanceMeters > TURN_LANE_MAX_M || atA < TURN_LANE_LOOK_M || outTo - outFrom < 10.0 || outTo > cum.last()) return null
+        val before = headingAlong(poly, cum, atA - TURN_LANE_LOOK_M, atA - 3.0)
+        val whole = turnDeg(before, headingAlong(poly, cum, outFrom, outTo))
+        // The connector leaves the road gently, as a lane does: a first step that bends more is a
+        // real turn of its own.
+        val peel = turnDeg(before, headingAlong(poly, cum, atA + 3.0, maxOf(atA + 6.0, atB - 3.0)))
+        val right = whole > 0
+        if (listOf(a.type, b.type).any { (it in RIGHT_TURNS && !right) || (it in LEFT_TURNS && right) }) return null
+        val fold = kotlin.math.abs(peel) <= TURN_LANE_PEEL_DEG && kotlin.math.abs(whole) in TURN_LANE_MIN_DEG..TURN_LANE_MAX_DEG
+        onTurnLane?.invoke(a, b, peel, whole, fold)
+        if (!fold) return null
+        val mod = if (right) "right" else "left"
+        return b.copy(
+            type = if (right) ManeuverType.TURN_RIGHT else ManeuverType.TURN_LEFT,
+            instruction = osrmPhrase("turn", mod, road, null, null, null),
+            instructionNoRoad = osrmPhrase("turn", mod, null, null, null, null),
+            lanes = b.lanes.ifEmpty { a.lanes },
+            laneHint = b.laneHint ?: a.laneHint,
+        )
+    }
+
+    /** The line's heading in degrees between two distances along it (0 north, 90 east). */
+    private fun headingAlong(poly: List<LatLng>, cum: DoubleArray, from: Double, to: Double): Double {
+        val p = app.vela.core.nav.RouteProjection.pointAt(poly, cum, from)
+        val q = app.vela.core.nav.RouteProjection.pointAt(poly, cum, to)
+        return Math.toDegrees(kotlin.math.atan2((q.lng - p.lng) * kotlin.math.cos(Math.toRadians(p.lat)), q.lat - p.lat))
+    }
+
+    /** The turn from heading [h1] to [h2], -180 to 180, right positive. */
+    private fun turnDeg(h1: Double, h2: Double) = ((h2 - h1 + 540.0) % 360.0) - 180.0
 
     private fun turnLane(poly: List<LatLng>, cum: DoubleArray, a: Maneuver, atA: Double, b: Maneuver, atB: Double): Maneuver? {
         val right = when (a.type) {
@@ -504,12 +582,8 @@ object RouteGeometry {
         val road = b.road ?: b.ref
         if (!(sameSide || joins) || road.isNullOrBlank() || !a.road.isNullOrBlank() || !a.ref.isNullOrBlank()) return null
         if (a.distanceMeters > TURN_LANE_MAX_M || atA < TURN_LANE_LOOK_M || atB + TURN_LANE_LOOK_M > cum.last()) return null
-        fun heading(from: Double, to: Double): Double {
-            val p = app.vela.core.nav.RouteProjection.pointAt(poly, cum, from)
-            val q = app.vela.core.nav.RouteProjection.pointAt(poly, cum, to)
-            return Math.toDegrees(kotlin.math.atan2((q.lng - p.lng) * kotlin.math.cos(Math.toRadians(p.lat)), q.lat - p.lat))
-        }
-        fun turn(h1: Double, h2: Double) = ((h2 - h1 + 540.0) % 360.0) - 180.0
+        fun heading(from: Double, to: Double) = headingAlong(poly, cum, from, to)
+        fun turn(h1: Double, h2: Double) = turnDeg(h1, h2)
         val before = heading(atA - TURN_LANE_LOOK_M, atA - 3.0)
         val lane = heading(atA + 3.0, maxOf(atA + 6.0, atB - 3.0))
         val after = heading(atB + 3.0, atB + TURN_LANE_LOOK_M)
@@ -575,8 +649,14 @@ object RouteGeometry {
     }
 
     /** How far a rename's corner must turn the line to be said as a turn (degrees). */
+    /** A turn is said "sharp" from this many degrees of turn, whichever router made the step
+     *  ([sharpMod], `ObfRouteEngine.spokenType`, `LineNamer.classify`, [bentRenames]). OSRM and
+     *  OsmAnd call a turn sharp from 120. Google, on 75 fixture trips (San Francisco, Sacramento,
+     *  Davis), said "Turn" at 14 of 15 turns between 115 and 140 degrees, and "Turn" at all 7
+     *  corners OSRM called sharp. */
+    const val SHARP_TURN_DEG = 135.0
     const val RENAME_TURN_DEG = 60.0
-    private const val RENAME_SHARP_DEG = 135.0
+    private const val RENAME_SHARP_DEG = SHARP_TURN_DEG
     /** The corner is read this close to the rename's node. A road that changes its name and then
      *  curves (an underpass ramping onto a parkway, the bend 30 m on) is not a turn. */
     private const val RENAME_TURN_REACH_M = 10.0
@@ -684,8 +764,36 @@ object RouteGeometry {
             inComplex = folded < EXIT_COMPLEX_GAP_M
             i = j
         }
+        return foldRepeatedExits(out)
+    }
+
+    /** A ramp step that says what the ramp step before it said (the same exit number or sign, on
+     *  the same side, within [REPEATED_EXIT_MAX_M]) is the same exit: OpenStreetMap can sign the
+     *  exit lane and the ramp past it alike, and the map matcher then says the exit twice, 400 m
+     *  apart. It folds into the first, which keeps its place and takes the second's length and
+     *  time. A bare ramp line is never folded: two of them can be two ramps. */
+    internal fun foldRepeatedExits(list: List<Maneuver>): List<Maneuver> {
+        val out = mutableListOf<Maneuver>()
+        for (m in list) {
+            val prev = out.lastOrNull()
+            val ramp = m.type == ManeuverType.RAMP_LEFT || m.type == ManeuverType.RAMP_RIGHT
+            val signed = m.instruction.any(Char::isDigit) || m.instruction.contains(" toward ")
+            if (ramp && signed && prev != null && prev.type == m.type && prev.distanceMeters <= REPEATED_EXIT_MAX_M &&
+                prev.instruction.equals(m.instruction, ignoreCase = true)
+            ) {
+                out[out.lastIndex] = prev.copy(
+                    distanceMeters = prev.distanceMeters + m.distanceMeters,
+                    durationSeconds = prev.durationSeconds + m.durationSeconds,
+                )
+            } else {
+                out += m
+            }
+        }
         return out
     }
+
+    /** The farthest a repeated exit sign is from the first ([foldRepeatedExits]). */
+    const val REPEATED_EXIT_MAX_M = 1000.0
 
     /** A bare turn this soon after a ramp starts is the ramp splitting ([consolidateExits]). */
     private const val RAMP_SPLIT_MAX_M = 200.0
@@ -747,6 +855,7 @@ object RouteGeometry {
                     durationSeconds = prev.durationSeconds + m.durationSeconds,
                     road = prev.road ?: m.road,
                     ref = prev.ref ?: m.ref,
+                    refHeading = if (prev.ref != null) prev.refHeading else m.refHeading,
                     renames = prev.renames + m.renames.map { it.copy(atMeters = it.atMeters + prev.distanceMeters) },
                 )
                 onRoads = onRoads + targets
@@ -768,7 +877,8 @@ object RouteGeometry {
      *  step lengths still tile the polyline (NavEngine locates each maneuver by a prefix-sum of step
      *  distances). A CONTINUE that is a GENUINE fork (lanes show an off-lane that also goes straight, "use the
      *  left 2 lanes to stay on I-80") is KEPT — it's a real decision and IS spoken. Never folds the first
-     *  maneuver, and STRAIGHT (a junction straight-through, a real intersection) is intentionally left alone. */
+     *  maneuver. STRAIGHT (a junction straight-through, a real intersection) is left alone; one that keeps
+     *  the route number arrives here as a CONTINUE already (sameRouteReclass). */
     /** A fork or keep whose sign's first route is the road the car is already on says so: "Keep
      *  left to stay on I 80 West". Read as "toward I 80 West" it sounded like a road to join, not
      *  the one being driven. The road the car is on is the one the step before it ends on (its last
@@ -790,6 +900,50 @@ object RouteGeometry {
     private val STAY_ON_TYPES = setOf(
         ManeuverType.FORK_LEFT, ManeuverType.FORK_RIGHT, ManeuverType.KEEP_LEFT, ManeuverType.KEEP_RIGHT,
     )
+
+    /**
+     * An exit or fork whose sign names both directions of one route ("Take exit 4A toward I 5
+     * North, I 5 South: Redding, Los Angeles") takes the sign of the fork right after it on the
+     * ramp when that one names a single direction of the same route ("Keep slight left toward I 5
+     * North: Redding"): the card, the step list, the "Then" line and the voice then name the way
+     * the route goes, as Google's do. The fork must start within [BOTH_WAYS_FORK_M] of the exit.
+     * Languages without a sign marker keep their text.
+     */
+    internal fun exitTowardNext(list: List<Maneuver>): List<Maneuver> {
+        val nav = app.vela.core.i18n.NavStringsRegistry.current()
+        /** A sign part's route and the words after its number ("I 5 North" to (I, 5) and "north"). */
+        fun routeWay(part: String): Pair<Pair<String, String>, String>? {
+            val key = app.vela.core.nav.routeKey(part) ?: return null
+            val way = part.trim().replace(ROUTE_NUMBER_LEAD, "").trim().lowercase()
+            return key to way
+        }
+        return list.mapIndexed { i, m ->
+            val next = list.getOrNull(i + 1) ?: return@mapIndexed m
+            if (m.type !in BOTH_WAYS_TYPES || next.type !in BOTH_WAYS_TYPES || m.distanceMeters > BOTH_WAYS_FORK_M) return@mapIndexed m
+            val mine = nav.signDestination(m.instruction) ?: return@mapIndexed m
+            val theirs = nav.signDestination(next.instruction) ?: return@mapIndexed m
+            val ways = nav.signParts(m.instruction).mapNotNull(::routeWay)
+            val bothWays = ways.groupBy({ it.first }, { it.second }).filterValues { w -> w.filter { it.isNotEmpty() }.toSet().size >= 2 }.keys
+            if (bothWays.isEmpty()) return@mapIndexed m
+            val nextWays = nav.signParts(next.instruction).mapNotNull(::routeWay)
+            val taken = nextWays.filter { it.first in bothWays && it.second.isNotEmpty() }
+            if (taken.isEmpty() || taken.map { it.second }.toSet().size != 1) return@mapIndexed m
+            fun swap(text: String?): String? = text?.let { t ->
+                if (t.endsWith(mine)) t.substring(0, t.length - mine.length) + theirs else t
+            }
+            onExitToward?.invoke(m, next, swap(m.instruction)!!)
+            m.copy(instruction = swap(m.instruction)!!, instructionNoRoad = swap(m.instructionNoRoad))
+        }
+    }
+
+    /** Study hook: each exit [exitTowardNext] rewrote, the step that gave the sign, and the new text. */
+    @Volatile internal var onExitToward: ((exit: Maneuver, next: Maneuver, rewritten: String) -> Unit)? = null
+    private val BOTH_WAYS_TYPES = STAY_ON_TYPES + setOf(ManeuverType.RAMP_LEFT, ManeuverType.RAMP_RIGHT)
+    /** A sign part's route and number ("I 5", "I-80", "US 50"), ahead of its direction words. */
+    private val ROUTE_NUMBER_LEAD = Regex("""^\S+[\s-]*\d{1,4}[A-Za-z]?\b""")
+    /** How far along an exit the fork that picks its direction may come: a ramp to both ways of
+     *  a route splits well within this (exit 4A's fork on the US 50 fixture is 322 m in). */
+    private const val BOTH_WAYS_FORK_M = 2000.0
 
     internal fun foldRenames(list: List<Maneuver>): List<Maneuver> {
         val out = mutableListOf<Maneuver>()
@@ -816,29 +970,50 @@ object RouteGeometry {
         return out
     }
 
+    /** The turns a traffic-light or stop-sign cue is for: plain and sharp lefts and rights. */
+    private val LIGHT_TURNS = setOf(ManeuverType.TURN_LEFT, ManeuverType.TURN_RIGHT, ManeuverType.SHARP_LEFT, ManeuverType.SHARP_RIGHT)
+
     /**
-     * Mark the traffic lights on the approach to each plain turn (`Maneuver.lightsBeforeM`), for
-     * the spoken landmark cue "Pass the traffic light, then turn left onto 5th Avenue". Only
-     * surface-street left and right turns (not ramps, merges, roundabouts or continues), only
-     * signals within [LIGHT_APPROACH_M] before the turn and within [LIGHT_SNAP_M] of the driven
-     * line (a light on a parallel street does not count), and never the turn's own junction.
-     * Signals at one junction count once. The instruction text is left alone: the engine adds
-     * the clause when it speaks, for the lights still ahead of the car (`NavEngine.lightLead`).
-     * The route itself comes back when no turn gains a light.
+     * Mark the traffic lights and stop signs on the approach to each plain turn, for the spoken
+     * landmark cues ("Go past this light, then turn left onto 5th Avenue", "At the light, ...",
+     * "At the stop sign, ..."). Only surface-street left and right turns, sharp ones too (not
+     * ramps, forks, merges, roundabouts or continues), and only what is within [LIGHT_APPROACH_M]
+     * before the turn.
+     *
+     * Lights: [signals] within [LIGHT_SNAP_M] of the driven line (a light on a parallel street does
+     * not count), one per junction ([LIGHT_CLUSTER_M]), as `Maneuver.lightsBeforeM`. A signal
+     * within [LIGHT_CLUSTER_M] of the turn is the turn's own and sets `Maneuver.lightAtTurn`.
+     *
+     * Stop signs: the [stops] the route stops at, by the map's rule for a stop sign on the route
+     * (`RouteProjection.stopIsOnRoute`: on the line, its road running the way the car comes in),
+     * one per junction, as `Maneuver.stopsBeforeM`. One within [STOP_AT_TURN_M] before the turn,
+     * or [STOP_PAST_TURN_M] past it (a sign on the junction's own node), sets
+     * `Maneuver.stopAtTurn`. The sign holding the street the route turns onto sits past the turn
+     * on a road across the approach, and is left out.
+     *
+     * The instruction text is left alone: the engine adds the clause when it speaks
+     * (`NavEngine.lightCue`). The route itself comes back when no turn gains either.
      */
-    fun enrichWithLights(route: Route, signals: List<LatLng>): Route {
+    fun enrichWithLights(route: Route, signals: List<LatLng>, stops: List<TrafficControl> = emptyList()): Route {
         val poly = route.polyline
-        if (signals.isEmpty() || poly.size < 2) return route
+        if ((signals.isEmpty() && stops.isEmpty()) || poly.size < 2) return route
         fun nearestIdx(p: LatLng): Int {
             var best = 0; var bd = Double.MAX_VALUE
             for (i in poly.indices) { val d = poly[i].distanceTo(p); if (d < bd) { bd = d; best = i } }
             return best
         }
+        val cum = if (stops.isEmpty()) DoubleArray(0) else app.vela.core.nav.RouteProjection.cumulative(poly)
         var marked = false
+        val words = app.vela.core.i18n.NavStringsRegistry.current()
+        val lotWords = setOf(words.intoLot(true), words.intoLot(false))
         val legs = route.legs.map { leg ->
             val idx = leg.maneuvers.map { nearestIdx(it.location) }
+            // The turn into a parking lot (ParkingLotTurn.wordDestination) and every turn after it
+            // take no stop sign: a sign by the entrance or between the aisles holds the lot's own
+            // traffic, and Google's voice says none there.
+            val lotFrom = leg.maneuvers.indexOfFirst { it.instruction in lotWords }.takeIf { it >= 0 } ?: Int.MAX_VALUE
             val newMans = leg.maneuvers.mapIndexed { i, m ->
-                if (i == 0 || (m.type != ManeuverType.TURN_LEFT && m.type != ManeuverType.TURN_RIGHT)) return@mapIndexed m
+                if (i == 0 || m.type !in LIGHT_TURNS) return@mapIndexed m
                 val toIdx = idx[i]; val fromIdx = idx[i - 1]
                 if (toIdx <= fromIdx) return@mapIndexed m
                 // Walk BACK from the turn along the line up to LIGHT_APPROACH_M: each approach
@@ -847,22 +1022,63 @@ object RouteGeometry {
                 var acc = 0.0; var k = toIdx
                 while (k > fromIdx && acc < LIGHT_APPROACH_M) { approach.add(poly[k] to acc); acc += poly[k].distanceTo(poly[k - 1]); k-- }
                 // A signal belonging to the turn's OWN junction is the one you're turning at, not one you
-                // "pass" first. Exclude any signal within LIGHT_CLUSTER_M of the turn vertex — the SAME
+                // "pass" first. Exclude any signal within LIGHT_CLUSTER_M of the turn vertex, the SAME
                 // radius the clustering below treats as one physical junction (one signal per approach can
                 // sit 25-30 m before the junction-center vertex, so LIGHT_SNAP_M=25 was too tight and let
-                // the turn's own light through; audit 2026-07-07). LIGHT_SNAP_M stays the on-the-driven-line
-                // snap tolerance.
+                // the turn's own light through). LIGHT_SNAP_M stays the on-the-driven-line snap tolerance.
                 val turnPt = poly[toIdx]
+                // The step before's corner: a light or stop sign there is that turn's, not this
+                // one's, when the two corners are close (a lot entrance just round a corner).
+                val prevPt = poly[fromIdx]
                 // Cluster the matched nodes: OSM maps one traffic_signals node per approach/carriageway at a
                 // junction, so counting raw nodes would say "pass 2 lights" for one physical intersection.
                 val clusters = ArrayList<Pair<LatLng, Double>>()
+                var atTurn = false
                 for (s in signals) {
-                    if (turnPt.distanceTo(s) < LIGHT_CLUSTER_M) continue
+                    if (prevPt.distanceTo(s) < LIGHT_CLUSTER_M) continue
+                    if (turnPt.distanceTo(s) < LIGHT_CLUSTER_M) { atTurn = true; continue }
                     val (at, before) = approach.minByOrNull { it.first.distanceTo(s) } ?: continue
                     if (at.distanceTo(s) >= LIGHT_SNAP_M) continue
                     if (clusters.none { it.first.distanceTo(s) < LIGHT_CLUSTER_M }) clusters.add(s to before)
                 }
-                if (clusters.isEmpty()) m else { marked = true; m.copy(lightsBeforeM = clusters.map { it.second }.sortedDescending()) }
+                var stopsBefore = emptyList<Double>()
+                var stopAtTurn = false
+                val turnAlong = if (stops.isEmpty()) 0.0 else cum[toIdx]
+                // From STOP_AT_TURN_M past the step before: a sign just past a corner the car has
+                // turned at holds the traffic coming the other way, or is that corner's.
+                val fromAlong = if (stops.isEmpty()) 0.0 else maxOf(cum[fromIdx] + STOP_AT_TURN_M, turnAlong - LIGHT_APPROACH_M)
+                if (stops.isNotEmpty() && fromAlong < turnAlong + STOP_PAST_TURN_M) {
+                    // Projected onto this step's stretch and a little past the turn only, so a
+                    // later stretch of the same line passing nearby cannot claim the sign. The whole
+                    // stretch, so a sign outside the window lands outside it instead of on its end.
+                    var hi = toIdx
+                    while (hi < poly.size - 1 && cum[hi] < turnAlong + STOP_PAST_TURN_M + 1.0) hi++
+                    val sub = poly.subList(fromIdx, hi + 1)
+                    val subCum = cum.copyOfRange(fromIdx, hi + 1)
+                    val stopClusters = ArrayList<Pair<LatLng, Double>>()
+                    for (c in stops) {
+                        if (c.kind != TrafficControl.Kind.STOP) continue
+                        val reach = if (c.roadBearingDeg == null) app.vela.core.nav.RouteProjection.STOP_NO_BEARING_M else app.vela.core.nav.RouteProjection.STOP_ON_ROUTE_M
+                        val at = app.vela.core.nav.RouteProjection.alongMeters(sub, subCum, c.loc, reach) ?: continue
+                        if (at < fromAlong || at > turnAlong + STOP_PAST_TURN_M) continue
+                        if (c.roadBearingDeg == null && at > turnAlong + STOP_NO_ROAD_PAST_M) continue
+                        // The approach's heading, also for a sign on the junction's own node.
+                        val heading = app.vela.core.nav.RouteProjection.bearingAt(sub, subCum, minOf(at, turnAlong - 1.0))
+                        if (c.roadBearingDeg != null && !app.vela.core.nav.RouteProjection.alignedWithRoad(heading, c.roadBearingDeg)) continue
+                        val before = turnAlong - at
+                        if (before <= STOP_AT_TURN_M) { stopAtTurn = true; continue }
+                        if (stopClusters.none { it.first.distanceTo(c.loc) < LIGHT_CLUSTER_M }) stopClusters.add(c.loc to before)
+                    }
+                    stopsBefore = stopClusters.map { it.second }.sortedDescending()
+                }
+                if (i >= lotFrom) { stopsBefore = emptyList(); stopAtTurn = false }
+                if (clusters.isEmpty() && !atTurn && stopsBefore.isEmpty() && !stopAtTurn) m else {
+                    marked = true
+                    m.copy(
+                        lightsBeforeM = clusters.map { it.second }.sortedDescending(), lightAtTurn = atTurn,
+                        stopsBeforeM = stopsBefore, stopAtTurn = stopAtTurn,
+                    )
+                }
             }
             leg.copy(maneuvers = newMans)
         }
@@ -951,10 +1167,22 @@ object RouteGeometry {
     }
     private const val RB_STRAIGHT_DEG = 30.0
 
-    private fun osrmStep(s: JsonObject, rb: app.vela.core.model.RoundaboutGeometry? = null): Maneuver? {
+    /** [mod] without "sharp" where OSRM's own bearings at the junction ([before], [after]) turn
+     *  less than [SHARP_TURN_DEG]. Roundabouts, departures and arrivals keep their modifier. */
+    internal fun sharpMod(type: String, mod: String?, before: Double?, after: Double?): String? {
+        if (mod == null || !mod.startsWith("sharp ") || type == "depart" || type == "arrive" || type in RB_ENTER || type in RB_EXIT) return mod
+        if (before == null || after == null) return mod
+        val turn = kotlin.math.abs(((after - before + 540.0) % 360.0) - 180.0)
+        return if (turn < SHARP_TURN_DEG) mod.removePrefix("sharp ") else mod
+    }
+
+    private fun osrmStep(s: JsonObject, rb: app.vela.core.model.RoundaboutGeometry? = null, prevRef: String? = null): Maneuver? {
         val man = s["maneuver"]?.jsonObject ?: return null
         val type = man["type"]?.jsonPrimitive?.contentOrNull ?: return null
-        val mod = roundaboutMod(type, man["modifier"]?.jsonPrimitive?.contentOrNull, rb)
+        val mod = sharpMod(
+            type, roundaboutMod(type, man["modifier"]?.jsonPrimitive?.contentOrNull, rb),
+            man["bearing_before"]?.jsonPrimitive?.doubleOrNull, man["bearing_after"]?.jsonPrimitive?.doubleOrNull,
+        )
         val loc = man["location"]?.jsonArray ?: return null
         val lat = loc.getOrNull(1)?.jsonPrimitive?.doubleOrNull ?: return null
         val lng = loc.getOrNull(0)?.jsonPrimitive?.doubleOrNull ?: return null
@@ -970,19 +1198,13 @@ object RouteGeometry {
         // Per-lane turn guidance for the Google-style diagram: the maneuver's own intersection
         // (intersections[0]) carries the approach lanes — each lane's allowed arrows + whether it
         // serves this turn (`valid`). Absent on most steps (only turns/exits with mapped lanes).
-        val lanes = s["intersections"]?.jsonArray?.firstOrNull()?.jsonObject
-            ?.get("lanes")?.jsonArray?.mapNotNull { el ->
-                val o = el.jsonObject
-                val inds = o["indications"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    ?: return@mapNotNull null
-                Lane(inds, o["valid"]?.jsonPrimitive?.booleanOrNull ?: false)
-            }.orEmpty()
+        val lanes = stepLanes(s, LatLng(lat, lng))
         // A ferry leg: the foot profile marks it with mode "ferry", the bicycle profile with the
         // intersection class "ferry" (its mode there is "pushing bike"). It is said as such, not as
         // a turn onto the ferry's name.
         val ferry = s["mode"]?.jsonPrimitive?.contentOrNull == "ferry" ||
             s["intersections"]?.jsonArray?.any { i -> i.jsonObject["classes"]?.jsonArray?.any { it.jsonPrimitive.contentOrNull == "ferry" } == true } == true
-        val effType = if (ferry) "ferry" else rampReclass(type, mod, dest)
+        val effType = if (ferry) "ferry" else sameRouteReclass(rampReclass(type, mod, dest), mod, ref, prevRef)
         return Maneuver(
             type = osrmType(effType, mod),
             instruction = osrmPhrase(effType, mod, road, dest, exits, man["exit"]?.jsonPrimitive?.intOrNull),
@@ -1005,6 +1227,38 @@ object RouteGeometry {
         )
     }
 
+    /**
+     * The lanes of step [s] for the lane diagram and the voice: its own intersection's
+     * (`intersections[0]`). Turning across a divided road, OSRM puts the step on the first
+     * carriageway, where every lane goes straight across and all count as valid, and gives the
+     * turn's own split at the second carriageway a few meters on. With every lane valid at the
+     * first, the first intersection within [DIVIDED_LANES_M] after it with the same number of
+     * lanes and a split is taken instead.
+     */
+    private fun stepLanes(s: JsonObject, at: LatLng): List<Lane> {
+        val ixs = s["intersections"]?.jsonArray ?: return emptyList()
+        fun lanesOf(ix: kotlinx.serialization.json.JsonElement): List<Lane> =
+            ix.jsonObject["lanes"]?.jsonArray?.mapNotNull { el ->
+                val o = el.jsonObject
+                val inds = o["indications"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?: return@mapNotNull null
+                Lane(inds, o["valid"]?.jsonPrimitive?.booleanOrNull ?: false)
+            }.orEmpty()
+        val own = ixs.firstOrNull()?.let(::lanesOf).orEmpty()
+        if (own.size < 2 || !own.all { it.valid }) return own
+        for (ix in ixs.drop(1)) {
+            val loc = ix.jsonObject["location"]?.jsonArray ?: break
+            val la = loc.getOrNull(1)?.jsonPrimitive?.doubleOrNull ?: break
+            val lo = loc.getOrNull(0)?.jsonPrimitive?.doubleOrNull ?: break
+            if (at.distanceTo(LatLng(la, lo)) > DIVIDED_LANES_M) break
+            val l = lanesOf(ix)
+            if (l.size == own.size && l.any { it.valid } && l.any { !it.valid }) return l
+        }
+        return own
+    }
+    /** How far past a step's first carriageway its second one is looked for, in meters. */
+    private const val DIVIDED_LANES_M = 30.0
+
     /** A SIGNLESS, DEAD-STRAIGHT "on ramp" is a divided-road transition, not a ramp (real-drive
      *  report 2026-07-21: "take the ramp" spoken while going straight on the same physical road
      *  through a rename, median and all). Where a dual carriageway continues straight and only
@@ -1019,6 +1273,18 @@ object RouteGeometry {
     internal fun rampReclass(type: String, mod: String?, dest: String?): String =
         if ((type == "on ramp" || type == "ramp") && dest == null && (mod == null || mod == "straight")) "new name"
         else type
+
+    /** A junction where the route number goes straight on under a new name ("turn" + "straight"
+     *  from Crossover Drive onto Park Presidio Bypass Drive, both CA 1, in San Francisco) is read
+     *  as a "new name": a silent rename that [foldRenames] folds into the step before, as Google's
+     *  "Stay on CA-1 N" has no step there. [ref] and [prevRef] are the step's own refs and the one
+     *  before it (OSRM's "CA 1;US 101" form); one route number in both is enough. */
+    internal fun sameRouteReclass(type: String, mod: String?, ref: String?, prevRef: String?): String {
+        if (type != "turn" || mod != "straight") return type
+        fun nums(s: String?) = s.orEmpty().split(';').mapNotNull { roadKey(it) }.toSet()
+        val here = nums(ref)
+        return if (here.isNotEmpty() && here.any { it in nums(prevRef) }) "new name" else type
+    }
 
     /** OSRM `maneuver.type` + `modifier` → Vela [ManeuverType] (for the arrow + haptic). */
     internal fun osrmType(type: String, mod: String?): ManeuverType {
@@ -1042,7 +1308,8 @@ object RouteGeometry {
             // there too). Any real bend keeps byMod(): OSRM's "continue left" is a 90° bend that
             // keeps the name — that's a TURN_LEFT and must still be spoken. NB "turn"+"straight"
             // below stays STRAIGHT (spoken): OSRM emits type "turn" only where an instruction is
-            // warranted (going straight is an active choice at that junction).
+            // warranted (going straight is an active choice at that junction). The exception, a
+            // route number that carries straight on, is made a "new name" first (sameRouteReclass).
             // A "new name" step is JUST a road rename on the same physical road — OSRM often stamps a
             // few-degrees "slight left"/"slight right" bearing artifact on a dead-straight rename node, so
             // treat those as straight too → CONTINUE (silent, like Google). "Olive Dr becomes Richards
@@ -1313,6 +1580,49 @@ object RouteGeometry {
     private const val BEHIND_M = 12.0
 
     /**
+     * True when [poly] turns round on itself within its first [SELF_LOOK_M], or by [upToM] (the
+     * end of its first leg) when that comes first: [SELF_RUN_M] or more of it runs back within
+     * [SELF_NEAR_M] of its own earlier line, the opposite way. A route that sends the car on to a
+     * U-turn in the road, or up a side street to turn there and come back, does. [goesBack]
+     * misses both: the road the route comes back along is one the car has not driven yet. The
+     * line within [SELF_GAP_M] behind each point is left out, where it is the same stretch of
+     * road. A switchback's legs part too soon to count.
+     */
+    internal fun doublesBack(poly: List<LatLng>, upToM: Double = Double.MAX_VALUE): Boolean {
+        if (poly.size < 2) return false
+        val cum = app.vela.core.nav.RouteProjection.cumulative(poly)
+        val end = minOf(cum.last(), SELF_LOOK_M, upToM)
+        var run = 0.0
+        var m = SELF_GAP_M
+        while (m + BACK_STEP_M <= end) {
+            val p = app.vela.core.nav.RouteProjection.pointAt(poly, cum, m)
+            val q = app.vela.core.nav.RouteProjection.pointAt(poly, cum, m + BACK_STEP_M)
+            val dir = bearingDeg(p, q)
+            // The nearest stretch of the line up to SELF_GAP_M before this point, and its way.
+            val limit = m - SELF_GAP_M
+            var best = Double.MAX_VALUE
+            var lineDir = 0.0
+            for (i in 1 until poly.size) {
+                if (cum[i - 1] >= limit) break
+                val a = poly[i - 1]
+                val b = if (cum[i] <= limit) poly[i] else app.vela.core.nav.RouteProjection.pointAt(poly, cum, limit)
+                if (a.distanceTo(b) < 1.0) continue
+                val d = distToSegment(p, a, b)
+                if (d < best) { best = d; lineDir = bearingDeg(a, b) }
+            }
+            val opposite = best <= SELF_NEAR_M && angleBetween(dir, lineDir) > BACK_OPPOSITE_DEG
+            run = if (opposite) run + BACK_STEP_M else 0.0
+            if (run >= SELF_RUN_M) return true
+            m += BACK_STEP_M
+        }
+        return false
+    }
+    private const val SELF_LOOK_M = 1500.0
+    private const val SELF_GAP_M = 40.0
+    private const val SELF_NEAR_M = 15.0
+    private const val SELF_RUN_M = 50.0
+
+    /**
      * The part of the car's track [behind] (oldest first) driven since it last turned round: the
      * newest stretch more than [BACK_OPPOSITE_DEG] off the way it goes now ([headingDeg], else
      * the direction of its newest [TURN_REF_M]), and everything before it, is dropped. A car
@@ -1383,7 +1693,8 @@ object RouteGeometry {
     /**
      * The routes a reroute may lead with, given the way the car is going: Google's (the list
      * [forwardChoice] keeps) and the open router's, reordered. A route [back] is one that turns
-     * the car round ([startsAgainst] the heading, or [goesBack] along its track), and [now] one
+     * the car round ([startsAgainst] the heading, [goesBack] along its track, or [doublesBack]
+     * on its own line), and [now] one
      * that does so where the car is rather than further on. A route that goes on beats one that
      * turns the car round further on (round a block, back from the next exit), which beats one
      * that turns it round where it is, while it costs no more than [FORWARD_MAX_EXTRA_S] or

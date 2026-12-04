@@ -41,11 +41,35 @@ data class Maneuver(
     // along the line (RouteGeometry.enrichWithLights; "Traffic-light guidance"). The voice says
     // "Pass the traffic light, then ..." for the ones still ahead of the car when it speaks.
     val lightsBeforeM: List<Double> = emptyList(),
+    // The turn's own junction has a traffic light (RouteGeometry.enrichWithLights): the voice says
+    // "At the light, turn left onto ..." near the turn and at it.
+    val lightAtTurn: Boolean = false,
+    // Stop signs the route stops at on the way to this maneuver, as meters before it, and whether
+    // the car stops at one at the turn itself (RouteGeometry.enrichWithLights): "At the stop sign,
+    // turn right onto ...", and further out "At the next stop sign" when none comes first.
+    val stopsBeforeM: List<Double> = emptyList(),
+    val stopAtTurn: Boolean = false,
     // OpenStreetMap bans this turn and both open routers refused it, but the legal way round cost
     // too much to replace Google's turn (TurnBans): the turn card and the step list say it may not
     // be allowed.
     val mayBeBanned: Boolean = false,
+    // The compass letter ("N") Google's own step signs [ref] with here ("Turn right onto CA-1 N"),
+    // which the map data does not carry (HybridRoute.headRefs). Null when no Google step says.
+    val refHeading: String? = null,
 ) {
+    /** [ref] as the turn card's shield reads it: with [refHeading] after it ("CA 1 N"). */
+    val shieldRef: String? get() = ref?.let { r -> refHeading?.let { "$r $it" } ?: r }
+
+    /** The route number of the road you are on [traveledM] meters past this maneuver, as a shield
+     *  reads it: with the letter Google gave where that number began (the latest rename passed that
+     *  has one, else [refHeading]), kept while the road keeps that number. */
+    fun shieldRefAt(traveledM: Double): String? {
+        val r = roadAt(traveledM).second ?: return null
+        val letter = renames.lastOrNull { it.atMeters <= traveledM && it.refHeading != null && sameRouteNumber(it.ref, r) }?.refHeading
+            ?: refHeading?.takeIf { sameRouteNumber(r, ref) }
+        return letter?.let { "$r $it" } ?: r
+    }
+
     /** What the VOICE should say for this maneuver, honoring the spoken-street-names preference. */
     fun spokenInstruction(): String =
         if (app.vela.core.nav.SpokenRoadNames.enabled) instruction else instructionNoRoad ?: instruction
@@ -54,8 +78,21 @@ data class Maneuver(
      *  already passed, else the road the maneuver itself entered. */
     fun roadAt(traveledM: Double): Pair<String?, String?> {
         var name = road; var r = ref
-        for (x in renames) { if (x.atMeters <= traveledM) { name = x.road; r = x.ref } else break }
+        for (x in renames) {
+            if (x.atMeters > traveledM) break
+            // A piece the map data has only by the road's number, with no name, is the same road:
+            // its name stays. The router calls it a new road, and the pill showed the bare number
+            // partway along a named state route (user drive 2026-12-02). A real new name is taken.
+            if (!(x.road.isNullOrBlank() && !name.isNullOrBlank() && sameRouteNumber(x.ref, r))) name = x.road
+            r = x.ref
+        }
         return name to r
+    }
+
+    private fun sameRouteNumber(a: String?, b: String?): Boolean {
+        fun key(s: String?) = s?.uppercase()?.filter { it.isLetterOrDigit() }?.takeIf { it.isNotEmpty() }
+        val ka = key(a) ?: return false
+        return ka == key(b)
     }
 }
 
@@ -68,8 +105,9 @@ data class ExitSign(val at: LatLng, val number: String?, val dest: String?, val 
  *  "E 8th St"), and the side it turns ([left]; null when the step does not say). */
 data class StepName(val at: LatLng, val road: String?, val left: Boolean?)
 
-/** A name change along a maneuver's leg: [atMeters] past the maneuver the road becomes [road] / [ref]. */
-data class RoadRename(val atMeters: Double, val road: String?, val ref: String?)
+/** A name change along a maneuver's leg: [atMeters] past the maneuver the road becomes [road] / [ref].
+ *  [refHeading] is the compass letter Google signs [ref] with from there (HybridRoute.headRefs). */
+data class RoadRename(val atMeters: Double, val road: String?, val ref: String?, val refHeading: String? = null)
 
 /**
  * The shape of a roundabout maneuver, so its glyph can be DRAWN rather than picked from a fixed
@@ -166,6 +204,14 @@ data class TrafficSpan(
     val level: Int,
     val startMeters: Double,
     val lengthMeters: Double,
+)
+
+/** One stretch of the route with a known posted limit, in km/h, located like [TrafficSpan] by
+ *  meters along the route's polyline. Stretches with no known limit are not listed. */
+data class LimitSpan(
+    val startMeters: Double,
+    val lengthMeters: Double,
+    val kmh: Double,
 )
 
 /**
@@ -307,6 +353,10 @@ data class Route(
      *  by `DirectionsParser`). A turn the map tiles leave unnamed takes the street of the one at
      *  its corner (`LineNamer`). Empty for every other router. */
     val stepNames: List<StepName> = emptyList(),
+    /** The posted limits along [polyline], when the router read them from its own data (the
+     *  on-device obf router). Empty for every other source: the drive samples those ahead of the
+     *  car instead ([app.vela.core.nav.LimitDrops.sample]). */
+    val limitSpans: List<LimitSpan> = emptyList(),
 ) {
     val hasLiveTraffic: Boolean get() = durationInTrafficSeconds != null
 

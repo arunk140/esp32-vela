@@ -2,18 +2,19 @@
 
 ## What you see
 
-Settings opens over the map as a list of thirteen pages with a search field above it.
+Settings opens over the map as a list of fourteen pages with a search field above it.
 
 - Appearance: theme, the map's own light or dark, font, interface size, map look (the Vela look
   on Liberty, or OpenFreeMap's Bright, Positron, Fiord or Black as served), map colors, map
   buttons (round or square), units, clock, language, directions language, Page transitions.
-- Map: traffic, transit lines, terrain, tilt, "Keep north up", "Turn the map as you drive", 3D buildings, map buttons, house
+- Map: traffic, transit lines, terrain, "Smooth zoom", tilt, "Keep north up", "Turn the map as you drive", 3D buildings, map buttons, house
   numbers, names on the map (English then romanized, English then local, local only, or local
   and English), where the map opens.
 - Places: "Place icons on the map", which places the map draws, how far out place names show,
   what a place page loads.
-- Navigation: route picker, motorcycle mode, road-ahead bar, arrow, speed limit and the
-  over-the-limit warning, lane guidance on the car screen, road numbers first, map keys, cameras
+- Navigation: route picker, motorcycle mode, road-ahead bar, arrow, speed limit and its
+  warnings (over the limit, a sharp drop ahead), lane guidance on the car screen, road numbers
+  first, map keys, cameras
   ([chapter 3](03-cameras.md)), traffic rechecks.
 - Nav device: pairing a Bluetooth display, its link, brightness, and what it also shows.
 - Voice: spoken directions, street names, the voice library, speed and volume.
@@ -27,6 +28,8 @@ Settings opens over the map as a list of thirteen pages with a search field abov
   ([chapter 7](07-talking-to-google.md)).
 - Performance: what loads ahead of time, how the map is drawn.
 - Diagnostics: diagnostics export, saved trips, the location and driving simulators.
+- Settings backup: one file with Vela's settings, and optionally your places, to move to another
+  phone.
 - About: version, update channel and checks ([chapter 12](12-releases.md)), map data credits,
   support, the project on GitHub.
 
@@ -79,12 +82,17 @@ Settings > Appearance has three choices that decide light or dark.
 
 - The theme: follow the system, Light, Dark, AMOLED black, or "Day and night", which is light
   from sunrise to sunset at your location.
-- Map: "Same as the app", Light, Dark, or "Day and night". The last puts the map on the sun
-  whatever the theme is, so the app can stay dark while the map is light by day.
+- Map: "Same as the app", Light, Dark, AMOLED black, or "Day and night". The last puts the map
+  on the sun whatever the theme is, so the app can stay dark while the map is light by day.
 - "Day and night while navigating" puts both the app and the map on the sun during a drive or
   in driving mode, whatever the two choices above say. Its switch is hidden when the theme is
   "Day and night" and the map follows the app or is on "Day and night" too, since it would
   change nothing.
+- "AMOLED black for dark" turns the dark that comes on by itself true black instead of dark
+  gray: the system's dark, either "Day and night", and a night drive. A map on "Same as the app"
+  is black whenever the app is. Dark and AMOLED black picked by hand stay as picked. The switch
+  is hidden when nothing turns dark by itself, and on the AMOLED black theme, which is black
+  every time.
 
 The sun is worked out once a minute from your last position, rounded to about a kilometer.
 Without a position from the last day, or without location permission, the app counts 7 pm to

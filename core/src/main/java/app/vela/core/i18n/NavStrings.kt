@@ -45,14 +45,35 @@ interface NavStrings {
     /** Said on getting back on it: EN "Following the route." */
     fun trackFollowing(): String
 
-    /** Landmark lead-in "Pass the traffic light" / "Pass N traffic lights" for Google-style guidance, prepended
-     *  to a turn ("Pass the light, then turn left onto 5th Ave"). Default "" = feature omitted for that language
-     *  (English-first); only added when it makes sense (1–2 signals right before a surface-street turn). */
+    /** Landmark lead-in EN "Go past this light", prepended to a turn ("Go past this light, then turn left onto
+     *  5th Ave"). Default "" = feature omitted for that language. Spoken for one light only
+     *  (`NavEngine.lightCue`); [count] is kept for the languages that word it by number. */
     fun passLights(count: Int): String = ""
 
     /** The lights lead-in joined to the turn: "Pass the traffic light, then turn left". A language
      *  with a [passLights] phrase joins it in its own words. */
     fun lightThen(lead: String, instruction: String): String = "$lead, then " + instruction.replaceFirstChar { it.lowercaseChar() }
+
+    /** A turn at a traffic light of its own: EN "At the light, turn left onto 5th Ave". Null = the
+     *  language has no such phrase and the turn is said alone. */
+    fun atLight(instruction: String): String? = null
+
+    /** A turn at a stop sign the car stops at: EN "At the stop sign, turn right onto 5th Ave".
+     *  Null = the language has no such phrase. */
+    fun atStop(instruction: String): String? = null
+
+    /** The same turn said further out, when no other stop sign comes first, in place of the
+     *  distance: EN "At the next stop sign, turn right onto 5th Ave". Null = no such phrase. */
+    fun atNextStop(instruction: String): String? = null
+
+    /** A far line's cue for a turn at the next light, Google's: EN "At the next light, turn left
+     *  onto ...". Null (the default) says the distance instead. */
+    fun atNextLight(instruction: String): String? = null
+
+    /** A turn at its own light with one light before it, on its far line: EN "Go past this light.
+     *  Then, at the next one, turn left onto 5th Ave", as Google says it. Null = the language says
+     *  the distance there. */
+    fun pastThenNextLight(instruction: String): String? = null
 
     /** The SPOKEN form of a sign instruction: the secondary sign destinations after a colon are
      *  dropped ("Take the ramp toward I 5 North: Vancouver British Columbia" -> "... toward I 5
@@ -84,6 +105,24 @@ interface NavStrings {
      *  such line. */
     fun stayOn(instruction: String, route: String): String? = null
 
+    /** The sign destinations of a ramp, exit, fork or merge step: the text after the language's
+     *  destination marker ("Take exit 4A toward I 5 S: Los Angeles, Sacramento" -> "I 5 S: Los
+     *  Angeles, Sacramento"), or null when the instruction has none. The turn card shows this in place of
+     *  the sentence (`TurnCardText`). Default = null (the card keeps the sentence until a language
+     *  overrides with its own marker, same English-first pattern as [repeatShort]). */
+    fun signDestination(instruction: String): String? = null
+
+    /** The direction beside a route shield ("N" in "I 5 N"), as the turn card writes it next to
+     *  the shield: Google's card spells it out ("NORTH"). Default = the letter, for a language
+     *  that has not given its words. */
+    fun shieldDirection(letter: String): String = letter
+
+    /** The on-screen SHORT form for places with one or two lines (the car's turn card and "then"
+     *  strip, the phone's Then tab): the arrow already says which side, so the words lead with the
+     *  exit number and the sign ("Take exit 72B toward CA 113 North: Woodland" -> "Exit 72B toward
+     *  CA 113 N"). Default = [spokenSign]; a language overrides with its own phrase heads. */
+    fun cue(instruction: String): String = spokenSign(instruction)
+
     /** A distance phrased for SPEECH, honoring the imperial/metric preference — "500 feet" / "150 mètres". */
     fun spokenDistance(meters: Double, imperial: Boolean): String
 
@@ -97,11 +136,32 @@ interface NavStrings {
      *  the ARRIVE step's banner text and appended to the spoken arrival when OSRM sent a side. */
     fun destinationSide(left: Boolean): String
 
-    /** Spoken when navigation begins — EN "Starting navigation. <first instruction>". */
+    /** Spoken when navigation begins. EN is the first instruction alone, as Google's ("Head
+     *  northeast on Covell Boulevard"); the other languages lead with their "starting navigation". */
     fun startNav(firstInstruction: String): String
+
+    /** The opener of a drive whose first spoken step comes within `NavEngine.CONTINUE_MIN_M`:
+     *  EN none, as Google's (its first words are that step's own line); the others [startNav]. */
+    fun openerNearStep(firstInstruction: String): String? = startNav(firstInstruction)
     /** The opener of a drive started while already rolling along its route, on [road]
      *  (NavSession.rollingOpener). A language without its own says its "continue onto" phrase. */
     fun continueOn(road: String): String = phrase("continue", null, road, null, null, null)
+
+    /** Google's line on a highway with nothing to do for a while: EN "Continue on I 80 East for 9
+     *  miles". [length] is from [spokenLength]. Null (the default) leaves it out. */
+    fun continueFor(road: String, length: String): String? = null
+
+    /** [continueFor] with no road, for a road that takes another name before the next step: EN
+     *  "Continue for 10 miles", as Google says it. Null (the default) leaves it out. */
+    fun continueAhead(length: String): String? = null
+
+    /** A stretch of road for [continueFor]: EN whole miles from 1.5 miles ("9 miles"), else
+     *  [spokenDistance] ("three quarters of a mile"). Default = [spokenDistance]. */
+    fun spokenLength(meters: Double, imperial: Boolean): String = spokenDistance(meters, imperial)
+
+    /** Google's second sentence for a fork whose sign names places only: EN "Follow signs for
+     *  Sacramento and South Lake Tahoe". Null (the default) keeps the places on the line. */
+    fun followSigns(places: List<String>): String? = null
 
     /** Spoken as each intermediate stop is passed — EN "You've reached <label>" (blank → "your stop"). */
     fun reachedStop(label: String): String
@@ -124,6 +184,11 @@ interface NavStrings {
      *  EN "Turn right onto Elm Street, then turn left onto Oak Avenue". Default = [instruction]
      *  alone: a language leaves this out until it has a line of its own that reads right. */
     fun thenNext(instruction: String, next: String): String = instruction
+
+    /** A drive's "then", Google's: the turn after said as its own short sentence once [instruction]
+     *  ends. EN "Turn right onto Elm Street. Then at the next light, you'll turn left". [next] comes
+     *  without its street when it is a turn, since its own line names it. Default = [thenNext]. */
+    fun thenAfter(instruction: String, next: String): String = thenNext(instruction, next)
 
     /** The last turn of a trip when it turns into the destination's parking lot, as the step's own
      *  text. EN "Turn left into the parking lot". The clause [intoLotThen] opens with. */
@@ -207,7 +272,8 @@ object EnNavStrings : NavStrings {
                 else -> "Take the ramp$toward"
             }
             "off ramp" -> if (exitNo != null) "Take exit$exitTab$toward" else "Take the exit$toward"
-            "fork" -> ("Keep $m").trim() + toward
+            // Google says "Keep left" at a fork, whatever its angle.
+            "fork" -> ("Keep ${m.removePrefix("slight ").removePrefix("sharp ")}").trim() + toward
             // Ordinal, like every other language here and like Google ("take the 2nd exit"): "take
             // exit 2" read as a numbered motorway exit (user 2026-09-05). Straight through is named
             // as such, with the exit count kept as the confirmation.
@@ -226,6 +292,9 @@ object EnNavStrings : NavStrings {
     override fun spokenDistance(meters: Double, imperial: Boolean): String = if (imperial) {
         val feet = meters * 3.28084
         if (feet < 800) "${(if (feet < 100) maxOf(10, (feet / 10).roundToInt() * 10) else (feet / 50).roundToInt() * 50)} feet"
+        // "A quarter mile" is 1,320 feet: nearer than about 1,150 it says too much. Google says
+        // "800 feet" and "1,000 feet" here. No comma: SpeechText splits a line at commas.
+        else if (feet < 1150) "${(feet / 100).roundToInt().coerceAtMost(10) * 100} feet"
         else {
             // Sub-mile distances SPEAK at quarter-mile granularity (user 2026-07-16: the voice
             // read "zero point five miles"; a human says "half a mile"). Google phrases the
@@ -251,7 +320,17 @@ object EnNavStrings : NavStrings {
 
     override fun inThen(distancePhrase: String, instruction: String): String = "In $distancePhrase, $instruction"
 
-    override fun passLights(count: Int): String = if (count <= 1) "Pass the traffic light" else "Pass $count traffic lights"
+    override fun passLights(count: Int): String = if (count <= 1) "Go past this light" else "Go past $count lights"
+
+    override fun atLight(instruction: String): String = "At the light, " + instruction.replaceFirstChar { it.lowercaseChar() }
+
+    override fun atStop(instruction: String): String = "At the stop sign, " + instruction.replaceFirstChar { it.lowercaseChar() }
+
+    override fun atNextStop(instruction: String): String = "At the next stop sign, " + instruction.replaceFirstChar { it.lowercaseChar() }
+
+    override fun atNextLight(instruction: String): String = "At the next light, " + instruction.replaceFirstChar { it.lowercaseChar() }
+
+    override fun pastThenNextLight(instruction: String): String = "Go past this light. Then, at the next one, " + instruction.replaceFirstChar { it.lowercaseChar() }
 
     // Trailing SEMICOLON on purpose (spoken-only string — NavEngine Speak, never displayed): bare text
     // gives the Piper voice no final prosody contour and the callout ended oddly; the user A/B'd
@@ -261,8 +340,31 @@ object EnNavStrings : NavStrings {
     override fun destinationSide(left: Boolean): String = if (left) "Your destination is on the left" else "Your destination is on the right"
     override fun destinationWillBe(left: Boolean?): String = left?.let { if (it) "Your destination will be on the left" else "Your destination will be on the right" } ?: destinationAhead()
 
-    override fun startNav(firstInstruction: String): String = "Starting navigation. $firstInstruction"
+    override fun startNav(firstInstruction: String): String = firstInstruction.ifBlank { "Starting navigation" }
+    override fun openerNearStep(firstInstruction: String): String? = null
     override fun continueOn(road: String) = "Continue on $road"
+
+    override fun continueFor(road: String, length: String): String = "Continue on $road for $length"
+    override fun continueAhead(length: String): String = "Continue for $length"
+
+    override fun followSigns(places: List<String>): String? = when (places.size) {
+        0 -> null
+        1 -> "Follow signs for ${places[0]}"
+        else -> "Follow signs for " + places.dropLast(1).joinToString(", ") + " and " + places.last()
+    }
+
+    // Google's: "In 600 feet, you will arrive at your destination", "Then you will arrive at your
+    // destination".
+    override fun destinationAhead(): String = "You will arrive at your destination"
+
+    override fun spokenLength(meters: Double, imperial: Boolean): String {
+        val whole = if (imperial) meters / 1609.34 else meters / 1000.0
+        return when {
+            imperial && whole >= 1.5 -> "${whole.roundToInt()} miles"
+            !imperial && whole >= 2.0 -> "${whole.roundToInt()} kilometers"
+            else -> spokenDistance(meters, imperial)
+        }
+    }
 
     override fun reachedStop(label: String): String =
         if (label.isNotBlank()) "You've reached $label" else "You've reached your stop"
@@ -278,6 +380,20 @@ object EnNavStrings : NavStrings {
     override fun intoLot(turnLeft: Boolean): String = "Turn ${if (turnLeft) "left" else "right"} into the parking lot"
 
     override fun thenNext(instruction: String, next: String): String = "$instruction, then " + next.replaceFirstChar { it.lowercase() }
+
+    override fun thenAfter(instruction: String, next: String): String {
+        // Google's wording: the light or stop sign becomes "the next" one, and a turn or a lane is
+        // what "you'll" do ("Then at the next stop sign, you'll turn left"); a ramp or an exit is
+        // said as it is ("Then take exit 4A").
+        val (cue, rest) = when {
+            next.startsWith("At the light, ") -> "at the next light, " to next.removePrefix("At the light, ")
+            next.startsWith("At the stop sign, ") -> "at the next stop sign, " to next.removePrefix("At the stop sign, ")
+            else -> "" to next
+        }
+        val lower = rest.replaceFirstChar { it.lowercase() }
+        val verb = if (lower.startsWith("turn ") || lower.startsWith("use ") || lower.startsWith("make ")) "you'll $lower" else lower
+        return "$instruction. Then $cue$verb"
+    }
 
     override fun intoLotThen(turnLeft: Boolean, label: String, left: Boolean?): String {
         val where = when (left) { true -> "is on your left"; false -> "is on your right"; null -> "is ahead" }
@@ -321,6 +437,31 @@ object EnNavStrings : NavStrings {
     }
 
     override fun stayOn(instruction: String, route: String): String? = "${repeatShort(instruction)} to stay on $route"
+
+    override fun signDestination(instruction: String): String? =
+        instruction.indexOf(" toward ").takeIf { it >= 0 }?.let { instruction.substring(it + " toward ".length).trim().ifEmpty { null } }
+
+    override fun shieldDirection(letter: String): String = when (letter.uppercase()) {
+        "N" -> "NORTH"; "S" -> "SOUTH"; "E" -> "EAST"; "W" -> "WEST"; else -> letter
+    }
+
+    // "Take the ramp on the right toward I 80 East: Sacramento" -> "Ramp toward I 80 E". Only the
+    // ramp and exit heads phrase() writes are shortened; Google's English ("Take exit 72B toward
+    // CA-113 N", "Take the ramp onto I-80 E") uses the same heads. Any other head ("Keep right",
+    // "Merge", "Turn left") stays, with only the compass words on route numbers shortened.
+    override fun cue(instruction: String): String {
+        val text = spokenSign(instruction)
+        val at = listOf(text.indexOf(" toward "), text.indexOf(" onto ")).filter { it > 0 }.minOrNull() ?: return text
+        val head = text.substring(0, at)
+        val word = if (text.startsWith(" toward ", at)) "toward" else "onto"
+        val sign = text.substring(at + word.length + 2).split(", ").joinToString(", ") { app.vela.core.nav.signRef(it) }
+        val short = when {
+            head == "Take the exit" -> "Exit"
+            head == "Take the ramp" || head == "Take the ramp on the right" || head == "Take the ramp on the left" -> "Ramp"
+            else -> EN_EXIT_HEAD.matchEntire(head)?.let { "Exit " + it.groupValues[1] } ?: head
+        }
+        return "$short $word $sign"
+    }
 
     override fun useLanesToDo(side: LaneSide, count: Int, instruction: String): String {
         val sideWord = when (side) { LaneSide.LEFT -> "left"; LaneSide.RIGHT -> "right"; LaneSide.CENTER -> "center" }
@@ -375,6 +516,9 @@ object EnNavStrings : NavStrings {
         return s
     }
 }
+
+/** "Take exit 72B", the numbered-exit head [EnNavStrings.cue] shortens to "Exit 72B". */
+private val EN_EXIT_HEAD = Regex("""Take exit (\S+)""")
 
 /** Whole-word road-abbreviation → spoken form, applied only by [EnNavStrings.expandForSpeech]. Road-type
  *  suffixes are case-insensitive; the directionals are uppercase (as they appear in road names) and come
@@ -2711,6 +2855,9 @@ object RoNavStrings : NavStrings {
 
     override fun repeatShort(instruction: String): String = instruction.substringBefore(" spre ")
 
+    override fun signDestination(instruction: String): String? =
+        instruction.indexOf(" spre ").takeIf { it >= 0 }?.let { instruction.substring(it + " spre ".length).trim().ifEmpty { null } }
+
     private fun roNum(x: Double): String {
         val s = x.toString().replace('.', ',')
         return if (s.endsWith(",0")) s.dropLast(2) else s
@@ -2966,6 +3113,11 @@ object FaNavStrings : NavStrings by EnNavStrings {
         if (lead.isBlank()) instruction else "$lead، سپس $instruction"
 
     override fun thenNext(instruction: String, next: String): String = "$instruction، سپس $next"
+    // No Persian phrase yet for a turn at a light or a stop sign: the English ones would be
+    // spoken in English.
+    override fun atLight(instruction: String): String? = null
+    override fun atStop(instruction: String): String? = null
+    override fun atNextStop(instruction: String): String? = null
 
     override fun spokenSign(instruction: String): String = instruction
     override fun repeatShort(instruction: String): String = instruction

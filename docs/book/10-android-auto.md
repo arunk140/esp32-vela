@@ -193,7 +193,9 @@ Zoom follows speed whenever the view follows a moving car, from 17.2 at rest to 
 and up, on a straight line, eased. With the phone's "Zoom to the next turn" on, a drive also zooms
 out until the next maneuver sits 40 px under the top of the visible area, no farther than the
 phone's floor, turns the camera toward it up to 90 degrees as the phone does (chapter 11), and
-lies flatter that far out. A fix that reports no speed takes the distance since the last
+lies flatter that far out. The car's map keeps the view centered and moves the arrow low by
+moving the camera's target, so the zoom is worked out for an arrow under the center: a tilted
+view reaches less road above a low row than above the middle. A fix that reports no speed takes the distance since the last
 fix over the time between them, because a fix read as parked held the zoom at its closest, and
 one with no bearing takes the direction from the last fix once it has moved a few meters. A pan,
 a pinch or a zoom button stops following until `RECENTER_MS` (6 s) has passed or you press
@@ -301,11 +303,16 @@ session's place list is not allowed on that display and crashes the app there.
   NE"); "Road numbers first" applies here too.
 - The card is Google's car teal (`TURN_CARD`). The host draws an app's card color about 20% darker,
   so the color set is #008A8B, which lands on Google's #006D6F.
-- Lanes are drawn as a bitmap of arrows, valid lanes white and the rest dimmed, for up to eight
-  lanes. With lane guidance off (`CarLanes`) no step carries lanes.
+- Lanes are a bitmap of the phone card's lane arrows, up to eight lanes: in a lane you can use,
+  the arrow for this turn is white, and everything else is gray, with a short dash between lanes.
+  With lane guidance off (`CarLanes`) no step carries lanes.
 - The time left is colored by traffic with the route line's thresholds: red when the live time
   runs more than 40% over the typical time, yellow over 15%, green below. A route without live
   traffic leaves it the host's default color.
+- A step's text is its short form (`NavStrings.cue`): "Exit 72B toward CA 113 N" in place of
+  "Take exit 72B toward CA 113 North: Woodland". The host cuts the turn card to two lines and the
+  "then" strip to one, and the arrow already shows the side, so the words lead with the exit
+  number and the sign. The cluster gets the same text.
 - Distances round to 10 below 100 ft or m and to 50 above, and switch to miles at 1,000 ft and to
   kilometers at 1,000 m. Zero is allowed so the host can say "now".
 

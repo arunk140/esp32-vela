@@ -213,6 +213,7 @@ private const val IDLE_WORK_GAP_MS = 1000L
 private const val HOUSE_NUMBER_NAV_MAX_MPS = 4.5f
 private const val IDLE_WORK_TRAIL_MS = 250L
 private const val NAV_CUT_M = 400.0       // cut piece length: 256 gradient texels over 400 m = 1.6 m each
+private const val NAV_CUT_SOFT = 0.6f / 256f // the cut's ramp, half its width: a little over a texel in all (routeGradient)
 private const val NAV_CUT_SLACK_M = 100.0 // slide the piece forward when the arrow gets this close to its end
 private const val NAV_CUT_BACK_M = 20.0   // the piece starts this far behind the arrow when it slides
 private const val NAV_CUT_HIDE_M = 12.0   // the ahead line goes gray up to here past the piece start (one texel of its own
@@ -232,6 +233,7 @@ private const val TRANSIT_PREV_WALK_LAYER = "vela-transit-prev-walk"
 private const val TRANSIT_PREV_RIDE_LAYER = "vela-transit-prev-ride"
 private const val TRANSIT_PREV_STOPS_LAYER = "vela-transit-prev-stops"
 private const val TRANSIT_PREV_FALLBACK_COLOR = "#4285F4" // rides whose agency sends no line color
+private const val TRANSIT_PREV_BIKE_SHARE_COLOR = "#007B8B" // a bike-share leg: the stations' badge teal (BikeShareMapLayer)
 private const val TRANSIT_PREV_WALK_COLOR = "#7C8A99" // dotted walk links, legible on both themes
 private const val ALT_INDEX_PROP = "vela-alt-index"
 private const val ROUTE_BUBBLE_SRC = "vela-route-bubble-src"
@@ -365,6 +367,9 @@ private const val TRANSIT_STOPS_SRC = "vela-transit-stops-src" // canonical GTFS
 private const val TRANSIT_STOPS_LAYER = "vela-transit-stops"
 private const val TRANSIT_STOP_IMG = "vela-transit-stop"
 private const val TRANSIT_STOP_INDEX_PROP = "vela_transit_stop_index"
+// Rail and subway stations from the basemap's poi layer (issue #999), below street zoom.
+private const val OSM_STATIONS_LAYER = "vela-osm-stations"
+private var lastOsmStationsKey: List<Boolean>? = null
 private const val AMBIENT_INDEX_PROP = "vela-ambient-index"
 private const val ACCURACY_SRC = "vela-me-accuracy-src"
 private const val ACCURACY_LAYER = "vela-me-accuracy"
@@ -534,6 +539,8 @@ data class MapMarker(
     val fuelPrice: String? = null, val houseNumber: String? = null, val drawn: Boolean = true,
     /** An area result's own framing zoom (`Place.areaZoom`, issue #752); null for a place. */
     val areaZoom: Double? = null,
+    /** Google's language-independent type (`Place.placeType`), which picks the icon first. */
+    val placeType: String? = null,
 )
 
 /** What the results fit keys on: the markers without their fuel prices, which can land after
@@ -577,6 +584,10 @@ private var lastPoiFuelOnly: Boolean? = null // identity-gate the nav gas-statio
 // because there are no ambient places to hide against.
 private var openHiddenIds: Set<String> = emptySet()
 private var openDisplacedIds: Set<String> = emptySet()
+/** Open places that are another copy of a drawn bike-share station ([hideBikeTwins]). */
+private var openBikeTwinIds: Set<String> = emptySet()
+private var lastBikeTwinPassMs = 0L
+private var lastBikeTwinZoom = -1
 private const val DEDUPE_NAME_M = 80.0 // agreeing names within this range = the same business, twice
 // The SAME name (after normalizing) reaches farther: Overture often pins a store at its parcel's
 // centroid, out in the parking lot, which put a chain's second copy past 80 m (user 2026-09-17).
@@ -695,8 +706,38 @@ private const val NAV_PLACES_HOLD_MS = 7000L
 
 /** Re-apply the id exclusions (and the drive-nav fuel-only rule) to the open places layers
  *  (icons + dots) without rebuilding them. */
+/** The open places that are another copy of a drawn bike-share station: a bike rental or bike
+ *  share place within [BikeShareStations.TWIN_M] of one leaves the open icon and dot layers, the
+ *  station's live counts standing in for it (SPEC 8, Bike-share stations). Reads only the loaded
+ *  tiles, through a native filter on the class, so it runs again as tiles load ([onCameraRest]). */
+private fun hideBikeTwins(style: Style, stations: List<app.vela.core.data.transit.Transitous.BikeStation>) {
+    lastBikeTwinPassMs = android.os.SystemClock.uptimeMillis()
+    val next = if (stations.isEmpty()) emptySet() else {
+        val bike = Expression.`in`(Expression.get("class"), Expression.literal(BikeShareStations.OPEN_TWIN_CLASSES))
+        val out = HashSet<String>()
+        style.sources.filter { it.id.startsWith("vela-places-src-") }.forEach { src ->
+            runCatching { (src as? VectorSource)?.querySourceFeatures(arrayOf("places"), bike) }.getOrNull()?.forEach { f ->
+                val id = f.getStringProperty("id") ?: return@forEach
+                val pt = f.geometry() as? Point ?: return@forEach
+                if (BikeShareStations.nearStation(LatLng(pt.latitude(), pt.longitude()), stations)) out += id
+            }
+        }
+        out
+    }
+    if (next != openBikeTwinIds) {
+        android.util.Log.i("VelaTransit", "bike share: ${next.size} open places hidden as copies of drawn stations")
+        openBikeTwinIds = next
+        applyOpenPlacesHidden(style)
+    }
+}
+
+/** The basemap's own bike rental points leave its icon tiers while bike-share stations are drawn:
+ *  the tiers show only where no open places archive covers the view, and carry no id to hide one
+ *  point by. Read by [applyPoiTierFilters], the car map's too. */
+@Volatile internal var poiTiersSkipBikeRental = false
+
 private fun applyOpenPlacesHidden(style: Style) {
-    val ids = openHiddenIds + openDisplacedIds
+    val ids = openHiddenIds + openDisplacedIds + openBikeTwinIds
     val byId: Expression? = if (ids.isEmpty()) null
     else Expression.not(Expression.`in`(Expression.get("id"), Expression.literal(ids.toTypedArray<Any>())))
     val civic: Expression? = if (!placesHideCivic) null
@@ -904,7 +945,7 @@ fun VelaMapView(
     transitTrains: Boolean = true, // ...and trains
     transitLines: List<app.vela.core.data.transit.Transitous.MapLine> = emptyList(), // track in each line's own color, drawn over the plain highlight
     satelliteOn: Boolean = false, // Esri World Imagery raster under the symbol layers (map button)
-    satDeep: Int = 0, // deep imagery for this area (issue #244): 0 none, 20..22 Esri native level, -1 Google fallback
+    satDeep: Int = 0, // deep imagery for this area (issues #244, #1018): see SatDeep
     topographyOn: Boolean = false, // terrain-relief hillshade; OFF by default (Google-style)
     previewTarget: LatLng?,
     navOverviewTick: Int = 0, // bumped by the in-nav Overview button — fly the camera out to the whole route
@@ -951,7 +992,7 @@ fun VelaMapView(
     osmBusinesses: Boolean = false, // draw OSM's businesses under the open places layer too (deduped by name)
     hideCivic: Boolean = false, // "Parks, schools and civic places" off: the open layer drops those groups
     navExitCallout: Pair<LatLng, String>? = null, // the exit you are taking: green bubble with its number
-    navTurnCallout: Pair<LatLng, String>? = null, // the street the next turn enters: blue bubble at the corner
+    navTurnCallout: TurnCallout? = null, // the street the next turn enters: blue bubble at the corner
     navShields: List<app.vela.core.nav.RouteShields.Shield> = emptyList(), // the driven road's number, on the route line
     inNavOverview: Boolean = false, // the view model's word on whether the route overview is up
     navTapPlaces: Boolean = false, // drive nav: show the divert-worthy places and let a tap offer one as a stop
@@ -964,6 +1005,8 @@ fun VelaMapView(
     flockCameras: List<app.vela.core.data.AlprCamera> = emptyList(), // ALPR/Flock cameras drawn at high zoom
     speedCameras: List<app.vela.core.data.SpeedCamera> = emptyList(), // fixed radar cameras (issue #229)
     transitStops: List<app.vela.core.data.transit.Transitous.MapStop> = emptyList(), // canonical GTFS stops at street zoom
+    bikeStations: List<app.vela.core.data.transit.Transitous.BikeStation> = emptyList(), // bike-share stations, empty while the layer is off
+    onBikeStationTap: (app.vela.core.data.transit.Transitous.BikeStation) -> Unit = {},
     navBannerBottomPx: Int = 0, // measured screen-Y of the maneuver banner's bottom edge; drops the compass below it during nav
     navBarTopPx: Float = 0f, // the nav bar's top edge in window px (0 = unknown); passed street bubbles fade out above it
     // Compass tap: return true to CONSUME (nav uses it to toggle heading-up/north-up); false runs
@@ -984,6 +1027,16 @@ fun VelaMapView(
     dpadController: MapDpadController? = null, // key-driven pan/zoom/select for D-pad-only devices (docs/dpad.md)
     modifier: Modifier = Modifier,
 ) {
+    // The Bike tab's expanded bike-share trip draws like a transit preview (SPEC 8, Bike share in
+    // directions). It comes from a holder because MapScreen takes no new parameter; the view
+    // model empties the holder whenever the Bike tab is not on screen. While it is open the bike
+    // route, its alternates and their time bubbles stand aside: dotted like a walk, the route
+    // read as part of the trip it lay under.
+    val bikeSharePreview = BikeShareTripsShown.preview.value
+    @Suppress("NAME_SHADOWING") val transitPreview = transitPreview ?: bikeSharePreview
+    @Suppress("NAME_SHADOWING") val routePolyline = if (bikeSharePreview != null) emptyList() else routePolyline
+    @Suppress("NAME_SHADOWING") val alternates = if (bikeSharePreview != null) emptyList() else alternates
+    @Suppress("NAME_SHADOWING") val routeBubbles = if (bikeSharePreview != null) emptyList() else routeBubbles
     val context = LocalContext.current
     val density = LocalDensity.current
     // Push MapLibre's compass below the status bar (it defaults to the top-right corner, which sits
@@ -1067,6 +1120,8 @@ fun VelaMapView(
     val ambientTap = rememberUpdatedState(onAmbientTap)
     val transitStopTap = rememberUpdatedState(onTransitStopTap)
     val transitStopsNow = rememberUpdatedState(transitStops)
+    val bikeStationTap = rememberUpdatedState(onBikeStationTap)
+    val bikeStationsNow = rememberUpdatedState(bikeStations)
     val parkingTap = rememberUpdatedState(onParkingTap)
     val cameraIdle = rememberUpdatedState(onCameraIdle)
     val longPress = rememberUpdatedState(onMapLongPress)
@@ -1196,6 +1251,9 @@ fun VelaMapView(
     val keyMove = remember { booleanArrayOf(false) }
     val navZoomSpeed = remember { floatArrayOf(0f) }          // low-passed speed driving the nav zoom
     val scaling = remember { booleanArrayOf(false) }          // a pinch-zoom is in progress
+    // The camera move that closes a zoom gesture (MapZoomGestures) is on its way: it is the user's,
+    // though made through the camera API. Cleared at the next camera idle.
+    val zoomSettling = remember { booleanArrayOf(false) }
     val navUserZoom = remember { doubleArrayOf(Double.NaN) }  // manual nav zoom override (NaN = auto)
     val camState = remember { doubleArrayOf(Double.NaN, 0.0, 0.0, 0.0) } // eased follow-camera [lat,lng,bearing,zoom]; lat NaN = needs re-seed
     val routeColorHolder = rememberUpdatedState(routeColor)
@@ -1329,8 +1387,11 @@ fun VelaMapView(
     // DRAWING: a finger that comes down on a drawn point owns the gesture. Dragging moves the
     // point, a plain tap removes it; anything else falls through to the map (pan, zoom, and the
     // tap that adds a point). The listener sees the touch before the map's own gestures.
+    // The zoom gestures (MapZoomGestures) see what the drawing leaves. With "Smooth zoom" off they
+    // are MapLibre's, and its scale listener runs the same hooks.
     // The same effect lends the voice search's retry the loaded street names (VoiceStreetRetry).
-    DisposableEffect(mapView, mapRef) {
+    val smoothZoom = app.vela.ui.SmoothZoom.on.value
+    DisposableEffect(mapView, mapRef, smoothZoom) {
         val map = mapRef
         if (map == null) onDispose { } else {
             val streets: (LatLng, Double) -> List<String> = { c, r -> streetNamesNear(map, c, r) }
@@ -1340,6 +1401,48 @@ fun VelaMapView(
             var held = -1
             var downX = 0f; var downY = 0f
             var moved = false
+            val zoomHooks = object : MapZoomGestures.Listener {
+                override fun onZoomBegin() {
+                    scaling[0] = true
+                    overviewLive[0] = false
+                    browseZoomGoal[0] = Double.NaN // fingers beat a pending locate-tap zoom
+                    val turn = map.gesturesManager.rotateGestureDetector
+                    if (!turn.isInProgress) turn.angleThreshold = TURN_START_PINCHING_DEG
+                }
+                // Capture the zoom CONTINUOUSLY (not only on end) so the override is set even
+                // if the end callback is missed; we keep FOLLOWING at it and never detach.
+                override fun onZoom() {
+                    if (navModeHolder.value) {
+                        val cp = map.cameraPosition
+                        navUserZoom[0] = cp.zoom
+                        zoomOverride.value(true)
+                        // Flatten as the pinch zooms out, while it is happening: the ticker
+                        // stands aside during a gesture, and a tilted view of a whole city is
+                        // what stalls (navTiltCap).
+                        val cap = navTiltCap(cp.zoom)
+                        if (cp.tilt > cap + 0.5) runCatching {
+                            map.moveCamera(CameraUpdateFactory.tiltTo(cap))
+                            navTiltEase[0] = cap
+                        }
+                    }
+                }
+                override fun onZoomEnd() {
+                    if (navModeHolder.value) {
+                        navUserZoom[0] = map.cameraPosition.zoom
+                        zoomOverride.value(true)
+                    }
+                    scaling[0] = false
+                    map.gesturesManager.rotateGestureDetector.angleThreshold = TURN_START_DEG
+                }
+                override fun following() = (navModeHolder.value && navFollowingHolder.value) || driveFollowingHolder.value
+                override fun onSettle() { zoomSettling[0] = true }
+            }
+            val zoomGestures = if (smoothZoom) MapZoomGestures(map, mapView, zoomHooks) else null
+            val scaleListener = if (smoothZoom) null else object : MapLibreMap.OnScaleListener {
+                override fun onScaleBegin(detector: StandardScaleGestureDetector) = zoomHooks.onZoomBegin()
+                override fun onScale(detector: StandardScaleGestureDetector) = zoomHooks.onZoom()
+                override fun onScaleEnd(detector: StandardScaleGestureDetector) = zoomHooks.onZoomEnd()
+            }.also { map.addOnScaleListener(it) }
             mapView.setOnTouchListener { _, ev ->
                 val dots = drawDotsHolder.value
                 twoDown[0] = when (ev.actionMasked) {
@@ -1347,7 +1450,7 @@ fun VelaMapView(
                     android.view.MotionEvent.ACTION_POINTER_UP -> ev.pointerCount - 1 >= 2
                     else -> false // down, up, cancel: one finger or none
                 }
-                when (ev.actionMasked) {
+                val drawTook = when (ev.actionMasked) {
                     android.view.MotionEvent.ACTION_DOWN -> {
                         held = -1
                         if (dots != null && dots.isNotEmpty()) {
@@ -1373,9 +1476,16 @@ fun VelaMapView(
                     android.view.MotionEvent.ACTION_CANCEL -> if (held < 0) false else { held = -1; true }
                     else -> held >= 0 // a second finger while a point is held: ignored
                 }
+                drawTook || zoomGestures?.onTouch(ev) == true
             }
             onDispose {
                 mapView.setOnTouchListener(null)
+                zoomGestures?.release()
+                scaleListener?.let { map.removeOnScaleListener(it) }
+                // The switch can flip in mid-zoom, and the end of that zoom is never told.
+                scaling[0] = false
+                zoomSettling[0] = false
+                map.gesturesManager.rotateGestureDetector.angleThreshold = TURN_START_DEG
                 if (VoiceStreetRetry.mapStreets === streets) VoiceStreetRetry.mapStreets = null
             }
         }
@@ -1398,6 +1508,10 @@ fun VelaMapView(
     }
     var styleRef by remember { mutableStateOf<Style?>(null) }
     val navPuck = remember { NavPuck() }
+    // Bumped when the nav ticker restarts with a fresh fix in hand: the recomposition takes that fix
+    // as new and engages the puck on it (see the restart in the nav ticker's effect).
+    val navReengage = remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    val turnArrowCut = remember { TurnArrowCut() }
     val turnDeclutter = remember { TurnDeclutter() }
     // The cross-street bubbles this map hid because the camera left the car (ids, to put back).
     val detachedBubblesHidden = remember { ArrayList<String>() }
@@ -1535,6 +1649,59 @@ fun VelaMapView(
         // is a blocking render-thread round trip that materializes every loaded road name on the
         // main thread (4a at the nav zoom: 100-430 features, 14-58 ms, and a 50 ms frame each time),
         // and the three-tick warm-up ran it three times per 400 m on every Latin-script drive.
+        // One callout point per crossing street (the pass below, and again when the zoom moves
+        // the bubbles' distances, navXLabelScale).
+        suspend fun placeLabels(
+            feats: List<Feature>, window: List<LatLng>, avoidHere: List<LatLng>, exclude: List<String>, upcoming: List<String>, scale: Double,
+        ): LinkedHashMap<String, Feature> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val out = LinkedHashMap<String, Feature>()
+            for (f in feats) {
+                val name = runCatching { f.getStringProperty("name") }.getOrNull() ?: continue
+                if (name.isBlank() || name in out || name in exclude) continue
+                val ref = runCatching { f.getStringProperty("ref") }.getOrNull()
+                if (ref != null && ref in exclude) continue
+                val cls = runCatching { f.getStringProperty("class") }.getOrNull() ?: continue
+                val tier = when (cls) {
+                    in NAV_LABEL_MAJOR_CLASSES -> "major"
+                    in NAV_LABEL_SLOW_CLASSES -> "minor"
+                    else -> continue
+                }
+                val geom = f.geometry() ?: continue
+                val lines: List<List<org.maplibre.geojson.Point>> = when (geom) {
+                    is org.maplibre.geojson.LineString -> listOf(geom.coordinates())
+                    is org.maplibre.geojson.MultiLineString -> geom.coordinates()
+                    else -> emptyList()
+                }
+                // Proper crossings OR a T-junction endpoint on the route (arterials
+                // are T-heavy); a next-turn target gets a wider touch radius because
+                // it meets the route at a shared vertex the crossing test can miss.
+                val touch = if (name in upcoming) 60.0 else 25.0
+                val at = lines.firstNotNullOfOrNull { pts ->
+                    crossLabelPoint(pts.map { it.longitude() to it.latitude() }, window, touch, avoidHere, scale)
+                } ?: continue
+                // Null = the point did not project onto the route; leave the
+                // property OFF so the layer's coalesce keeps the callout rather
+                // than treating it as "already passed" (which hid whole streets).
+                val atM = app.vela.core.nav.RouteProjection.alongMeters(
+                    routePolyline, routeCum, LatLng(at.second, at.first), 400.0,
+                )
+                out[name] = Feature.fromGeometry(Point.fromLngLat(at.first, at.second)).apply {
+                    addStringProperty("name", name)
+                    addStringProperty("tier", tier)
+                    // Where this callout sits along the route, so the layer can drop it
+                    // the moment the puck is past it (user 2026-09-17: bubbles hung
+                    // behind the car and ran into the bottom bar).
+                    atM?.let { addNumberProperty(NAV_XLABEL_AT_PROP, it) }
+                    runCatching { f.getStringProperty("name:en") }.getOrNull()?.let { addStringProperty("name:en", it) }
+                    runCatching { f.getStringProperty("name:latin") }.getOrNull()?.let { addStringProperty("name:latin", it) }
+                }
+                if (out.size >= 60) break
+            }
+            out
+        }
+        class PlacedPass(val feats: List<Feature>, val window: List<LatLng>, val avoid: List<LatLng>, val exclude: List<String>, val upcoming: List<String>)
+        var placedPass: PlacedPass? = null
+        var placedScale = 1.0
         var dictStaleTicks = 0
         var emptyPassTicks = 0 // consecutive quantum passes that placed no label (tiles still loading)
         while (true) {
@@ -1593,52 +1760,10 @@ fun VelaMapView(
                             val avoidHere = navFurnitureHolder.value.filter { it.lat in wLatLo..wLatHi && it.lng in wLngLo..wLngHi }
                             val exclude = labelExcludeHolder.value
                             val upcoming = upcomingRoadsHolder.value
-                            val points = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                val out = LinkedHashMap<String, Feature>()
-                                for (f in feats) {
-                                    val name = runCatching { f.getStringProperty("name") }.getOrNull() ?: continue
-                                    if (name.isBlank() || name in out || name in exclude) continue
-                                    val ref = runCatching { f.getStringProperty("ref") }.getOrNull()
-                                    if (ref != null && ref in exclude) continue
-                                    val cls = runCatching { f.getStringProperty("class") }.getOrNull() ?: continue
-                                    val tier = when (cls) {
-                                        in NAV_LABEL_MAJOR_CLASSES -> "major"
-                                        in NAV_LABEL_SLOW_CLASSES -> "minor"
-                                        else -> continue
-                                    }
-                                    val geom = f.geometry() ?: continue
-                                    val lines: List<List<org.maplibre.geojson.Point>> = when (geom) {
-                                        is org.maplibre.geojson.LineString -> listOf(geom.coordinates())
-                                        is org.maplibre.geojson.MultiLineString -> geom.coordinates()
-                                        else -> emptyList()
-                                    }
-                                    // Proper crossings OR a T-junction endpoint on the route (arterials
-                                    // are T-heavy); a next-turn target gets a wider touch radius because
-                                    // it meets the route at a shared vertex the crossing test can miss.
-                                    val touch = if (name in upcoming) 60.0 else 25.0
-                                    val at = lines.firstNotNullOfOrNull { pts ->
-                                        crossLabelPoint(pts.map { it.longitude() to it.latitude() }, window, touch, avoidHere)
-                                    } ?: continue
-                                    // Null = the point did not project onto the route; leave the
-                                    // property OFF so the layer's coalesce keeps the callout rather
-                                    // than treating it as "already passed" (which hid whole streets).
-                                    val atM = app.vela.core.nav.RouteProjection.alongMeters(
-                                        routePolyline, routeCum, LatLng(at.second, at.first), 400.0,
-                                    )
-                                    out[name] = Feature.fromGeometry(Point.fromLngLat(at.first, at.second)).apply {
-                                        addStringProperty("name", name)
-                                        addStringProperty("tier", tier)
-                                        // Where this callout sits along the route, so the layer can drop it
-                                        // the moment the puck is past it (user 2026-09-17: bubbles hung
-                                        // behind the car and ran into the bottom bar).
-                                        atM?.let { addNumberProperty(NAV_XLABEL_AT_PROP, it) }
-                                        runCatching { f.getStringProperty("name:en") }.getOrNull()?.let { addStringProperty("name:en", it) }
-                                        runCatching { f.getStringProperty("name:latin") }.getOrNull()?.let { addStringProperty("name:latin", it) }
-                                    }
-                                    if (out.size >= 60) break
-                                }
-                                out
-                            }
+                            val scale = navXLabelScale(camZoom)
+                            val points = placeLabels(feats, window, avoidHere, exclude, upcoming, scale)
+                            placedPass = PlacedPass(feats, window, avoidHere, exclude, upcoming)
+                            placedScale = scale
                             val names = points.keys.toList()
                             navLabelFeatures = points.values.toList()
                             if (names != lastApplied) {
@@ -1668,7 +1793,24 @@ fun VelaMapView(
                     }
                 }
             }
-            kotlinx.coroutines.delay(2_000)
+            // Between passes: the camera's zoom moves the bubbles' distances (navXLabelScale), so
+            // they are placed again from the last pass's streets when it has moved enough.
+            repeat((2_000L / NAV_XLABEL_RESCALE_MS).toInt()) {
+                kotlinx.coroutines.delay(NAV_XLABEL_RESCALE_MS)
+                val pass = placedPass ?: return@repeat
+                val z = mapRef?.cameraPosition?.zoom ?: return@repeat
+                val sc = navXLabelScale(z)
+                if (kotlin.math.abs(sc - placedScale) < NAV_XLABEL_RESCALE_STEP) return@repeat
+                placedScale = sc
+                val pts = placeLabels(pass.feats, pass.window, pass.avoid, pass.exclude, pass.upcoming, sc)
+                if (pts.isEmpty()) return@repeat
+                navLabelFeatures = pts.values.toList()
+                runCatching {
+                    style.getSourceAs<GeoJsonSource>(NAV_XLABEL_SRC)?.setGeoJson(FeatureCollection.fromFeatures(pts.values.toList()))
+                    val names = pts.keys.toList()
+                    if (names != lastApplied) { lastApplied = names; resetNavLabelCut(style, navPuck.progressM) }
+                }
+            }
         }
     }
     // Accelerometer feed for the puck's speed Kalman — collected only during nav, written into a
@@ -1766,7 +1908,7 @@ fun VelaMapView(
         val style = styleRef ?: return@LaunchedEffect
         val vis = if (navMode) Property.NONE else Property.VISIBLE
         runCatching {
-            listOf("poi_r1", "poi_r7", "poi_r20", "poi_transit").forEach { id ->
+            listOf("poi_r1", "poi_r7", "poi_r20", "poi_transit", OSM_STATIONS_LAYER).forEach { id ->
                 style.getLayer(id)?.setProperties(PropertyFactory.visibility(vis))
             }
         }
@@ -1882,7 +2024,7 @@ fun VelaMapView(
     LaunchedEffect(satelliteOn, satDeep, styleRef) {
         val style = styleRef ?: return@LaunchedEffect
         // -1 is the Google imagery fallback where Esri tops out; without Google, no deep layer.
-        runCatching { ensureSatelliteDeep(style, satelliteOn, if (satDeep == -1 && app.vela.ui.GoogleFree.on.value) 0 else satDeep) }
+        runCatching { ensureSatelliteDeep(style, satelliteOn, SatDeep.forStyle(satDeep, app.vela.ui.GoogleFree.on.value)) }
     }
 
     // Transit itinerary preview (issue #233): draw/clear the expanded chooser row's legs.
@@ -1944,6 +2086,7 @@ fun VelaMapView(
             }
         }
         ovlGateKey[0] = "" // fresh layers -> stale verdict; next idle/render pass re-evaluates
+        applyBuildingFloor(StyleHost(style)) // a drive's far tiles keep the new layers' houses too
     }
 
     // Posted-speed-limit overlay (OSM maxspeed PMTiles, streamed): an INVISIBLE-but-queryable line layer.
@@ -2029,6 +2172,12 @@ fun VelaMapView(
     osmBusinessesOn = osmBusinesses
     // The exit callout's one feature (or none). Cheap enough to push on every change of the
     // maneuver; the layer itself is built with the rest of the nav labels.
+    // Houses in a drive's far, lower-detail tiles (applyBuildingFloor).
+    LaunchedEffect(navMode, styleRef) {
+        val style = styleRef ?: return@LaunchedEffect
+        navBuildingFloor = navMode
+        applyBuildingFloor(StyleHost(style))
+    }
     LaunchedEffect(navExitCallout, styleRef, navMode) {
         val style = styleRef ?: return@LaunchedEffect
         val src = style.getSourceAs<GeoJsonSource>(NAV_EXIT_SRC) ?: return@LaunchedEffect
@@ -2055,12 +2204,52 @@ fun VelaMapView(
         }
         if (src == null) return@LaunchedEffect
         val c = navTurnCallout.takeIf { navMode }
-        src.setGeoJson(
-            if (c == null) FeatureCollection.fromFeatures(emptyList())
+        fun upload(side: String?) = src.setGeoJson(
+            if (c == null || side == null) FeatureCollection.fromFeatures(emptyList())
             else FeatureCollection.fromFeature(
-                Feature.fromGeometry(Point.fromLngLat(c.first.lng, c.first.lat)).apply { addStringProperty("name", c.second) },
+                Feature.fromGeometry(Point.fromLngLat(c.at.lng, c.at.lat)).apply {
+                    addStringProperty("name", c.label)
+                    addStringProperty("side", side)
+                },
             ),
         )
+        upload(c?.side)
+        // A light, stop sign or camera on the corner: the bubble moves a fixed few dp along the
+        // cross street, away from the turn (TurnCallout.nudgeDeg), the same on screen at any zoom.
+        val off = c?.nudgeDeg?.let { d ->
+            val r = Math.toRadians(d)
+            arrayOf((Math.sin(r) * NAV_TURN_NUDGE_DP).toFloat(), (-Math.cos(r) * NAV_TURN_NUDGE_DP).toFloat())
+        } ?: arrayOf(0f, 0f)
+        runCatching {
+            style.getLayer(NAV_TURN_LAYER)?.setProperties(
+                PropertyFactory.iconTranslate(off), PropertyFactory.textTranslate(off),
+                PropertyFactory.iconTranslateAnchor(Property.ICON_TRANSLATE_ANCHOR_MAP),
+                PropertyFactory.textTranslateAnchor(Property.TEXT_TRANSLATE_ANCHOR_MAP),
+            )
+        }
+        // A bubble reaching off the screen's edge goes to the other side of its corner while
+        // its own side has no room, and comes back once it does (user drive 2026-12-02: a left
+        // turn near the right edge had its street name cut off). One point feature, re-sent
+        // only when the side changes.
+        if (c == null || c.side == TurnCallout.CENTER) return@LaunchedEffect
+        val d = context.resources.displayMetrics.density
+        val bubbleW = run {
+            val p = android.graphics.Paint().apply { typeface = android.graphics.Typeface.DEFAULT_BOLD; textSize = 13.5f * d }
+            minOf(p.measureText(c.label), 12f * 13.5f * d) + NAV_TURN_BUBBLE_PAD_DP * d
+        }
+        var shown = c.side
+        while (true) {
+            kotlinx.coroutines.delay(NAV_TURN_SIDE_TICK_MS)
+            val side = runCatching {
+                val map = mapRef ?: return@runCatching null
+                val x = map.projection.toScreenLocation(org.maplibre.android.geometry.LatLng(c.at.lat, c.at.lng)).x
+                turnCalloutSide(c.side, shown, x, mapView.width.toFloat(), bubbleW, NAV_TURN_EDGE_DP * d, NAV_TURN_BACK_SLACK_DP * d)
+            }.getOrNull() ?: continue
+            if (side != shown) {
+                shown = side
+                runCatching { upload(side) }
+            }
+        }
     }
     // ROUTE SHIELDS: the number of the road being driven, on the route line (RouteShields). The
     // basemap's own shield layers are hidden in a drive, so without these the driven road has no
@@ -2129,6 +2318,7 @@ fun VelaMapView(
         // is filtered out of both tiers the moment the tap resolved, and stays out across restarts.
         openHiddenIds = hiddenOpenPlaceIds
         openDisplacedIds = emptySet() // fresh sources/style: the dedupe recomputes on its next pass
+        openBikeTwinIds = emptySet()
         val hiddenFilter = if (hiddenOpenPlaceIds.isEmpty()) null else Expression.not(
             Expression.`in`(Expression.get("id"), Expression.literal(hiddenOpenPlaceIds.toTypedArray<Any>())),
         )
@@ -2527,6 +2717,23 @@ fun VelaMapView(
         runCatching { ensureTransitLines(style, if (transitOn && !driveNavNow) transitLines else emptyList(), transitMetro, transitTrains, darkTheme) }
         runCatching { ensureTransit(style, transitOn, accentMetro, accentTrains) }
     }
+    // Bike-share stations (SPEC 8): their own source and layer, rebuilt on a new style or theme.
+    LaunchedEffect(bikeStations, styleRef, darkTheme, amoled, poiIconScale, poiLabelScale) {
+        val style = styleRef ?: return@LaunchedEffect
+        runCatching {
+            BikeShareMapLayer.apply(context, style, bikeStations, darkTheme, amoled, poiIconScale, poiLabelScale, below = TRANSIT_STOPS_LAYER)
+        }
+        // Other copies of the drawn stations step aside: the basemap's bike rental points, and
+        // the open places near a station, now and once the tiles under them have loaded.
+        val skipTiers = bikeStations.isNotEmpty()
+        if (skipTiers != poiTiersSkipBikeRental) {
+            poiTiersSkipBikeRental = skipTiers
+            runCatching { applyPoiTierFilters(style, lastPoiFuelOnly ?: false) }
+        }
+        runCatching { hideBikeTwins(style, bikeStations) }
+        kotlinx.coroutines.delay(2_000)
+        runCatching { hideBikeTwins(style, bikeStations) }
+    }
     // The shape being drawn is the last of `shapes` once it has two points (MapSurface appends it).
     // It draws from a source of its own, so a dragged point uploads that one shape: on one shared
     // source every move event would re-upload and re-tile every saved shape.
@@ -2540,16 +2747,22 @@ fun VelaMapView(
     }
     // Turn arrows on the route at the turns ahead (issue #804), during a drive alone. Cut from the
     // line drawn here (routePolyline), not the guidance line, which can run meters to one side of
-    // it; off the main thread, since the drawn line is the long, smoothed one.
+    // it; off the main thread, since the drawn line is the long, smoothed one. The step before the
+    // one in hand keeps its arrow: the car is still driving through the part past the corner, and
+    // the drive ticker cuts it away as the car goes (TurnArrowCut).
     val turnArrowsFor = app.vela.ui.TurnArrows.input.value
     LaunchedEffect(turnArrowsFor, routePolyline, navMode, styleRef) {
         val style = styleRef ?: return@LaunchedEffect
         val f = turnArrowsFor
         val arrows = if (!navMode || f == null) emptyList() else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-            runCatching { app.vela.core.nav.TurnArrowGeometry.arrows(f.route, f.step, routePolyline.takeIf { it.size >= 2 } ?: f.route.polyline) }
+            runCatching { app.vela.core.nav.TurnArrowGeometry.arrows(f.route, f.step - 1, routePolyline.takeIf { it.size >= 2 } ?: f.route.polyline) }
                 .getOrDefault(emptyList())
         }
-        runCatching { ensureTurnArrows(style, arrows) }.onFailure { android.util.Log.w("VelaTurnArrows", "arrows: ${it.message}") }
+        runCatching { ensureTurnArrows(style, arrows, turnArrowCut) }.onFailure { android.util.Log.w("VelaTurnArrows", "arrows: ${it.message}") }
+        if (turnArrowCut.anyPending()) {
+            kotlinx.coroutines.delay(TURN_ARROW_SHOW_MS)
+            runCatching { turnArrowCut.showPending(style) }
+        }
     }
     LaunchedEffect(shapeDraft, drawDots, styleRef) {
         val style = styleRef ?: return@LaunchedEffect
@@ -2730,13 +2943,12 @@ fun VelaMapView(
                 st.getLayer(id)?.setProperties(PropertyFactory.iconSize(0.8f * sc))
             }
             st.getLayer(TRANSIT_STOPS_LAYER)?.setProperties(
-                PropertyFactory.iconSize(
-                    Expression.interpolate(
-                        Expression.linear(), Expression.zoom(),
-                        Expression.stop(15f, 0.78f * sc), Expression.stop(17f, 1.1f * sc), Expression.stop(19f, 1.4f * sc),
-                    ),
-                ),
+                PropertyFactory.iconSize(transitStopSize(sc)),
                 PropertyFactory.textSize(10.5f * lc),
+            )
+            st.getLayer(OSM_STATIONS_LAYER)?.setProperties(
+                PropertyFactory.iconSize(osmStationSize(sc)),
+                PropertyFactory.textSize(11f * lc),
             )
             val controlsScaled = Expression.interpolate(
                 Expression.linear(), Expression.zoom(),
@@ -3312,8 +3524,20 @@ fun VelaMapView(
         }
         wasNavRef[0] = true
         navPuck.engaged = false
+        // A restart (a new route after a reroute, the route back after a stretch off it) engages on
+        // the fix already in hand when it is fresh. Waiting for the next one held the camera still
+        // for up to a second, and it then swung round whatever turn the car made meanwhile.
+        if (FixAge.ageMs(myLocationHolder.value) > 0L) { navPuck.lastFixLoc = null; navReengage.intValue++ }
+        // The camera picks up from where it is: off the route the free follow turned it with the
+        // car, and the eased bearing kept from before snapped it back by that much, then swung
+        // it round again.
+        camState[0] = Double.NaN
         navPuck.lastFixV = Double.NaN; navPuck.gpsBrake = 0.0 // a new drive measures its own braking
         navPuck.gyro.reset()
+        // The arrow starts from the car's course when the car is moving: the angle kept from before
+        // a reroute spun it round on the first frames when the car had turned meanwhile.
+        val courseNow = myBearingHolder.value
+        if (courseNow != null && (mySpeedHolder.value ?: 0f) >= 2f) navPuck.displayBearing = courseNow
         val navWin = doubleArrayOf(Double.NaN) // route-split window end (m); relaunch = fresh route = re-anchor
         val cutStart = doubleArrayOf(Double.NaN) // cut piece [start, end] along the route (m)
         val cutEnd = doubleArrayOf(Double.NaN)
@@ -3557,6 +3781,7 @@ fun VelaMapView(
                     navPuck.headWinMin = app.vela.ui.AppTune.value("headWinMin", HEAD_WIN_MIN_M).coerceIn(0.0, 40.0)
                     navPuck.headLeadS = app.vela.ui.AppTune.value("headLeadS", HEAD_LEAD_S).coerceIn(0.0, 2.0)
                     navPuck.camLeadS = app.vela.ui.AppTune.value("camLeadS", CAM_LEAD_S).coerceIn(0.0, 2.0)
+                    navPuck.gyroCourseOn = app.vela.ui.AppTune.value("gyroCourse", 1.0) >= 0.5
                 }
                 val headWin = maxOf(win, navPuck.headWinMin)
                 val headM = puckM + navPuck.speed * navPuck.headLeadS
@@ -3595,7 +3820,11 @@ fun VelaMapView(
                     val cap = if (android.os.SystemClock.elapsedRealtime() - worldAccelAt[0] > GYRO_FRESH_MS) null
                         else app.vela.core.location.GyroHeading.accelCapDps(
                             kotlin.math.hypot(worldAccel[0].toDouble(), worldAccel[1].toDouble()), navPuck.speed)
-                    navPuck.displayBearing = gh.update(dtEase.toDouble(), gyroRate, refBrg, navPuck.speed, env[0], env[1], cap).toFloat()
+                    val course = navPuck.fixCourse.takeIf {
+                        navPuck.gyroCourseOn && !it.isNaN() && navPuck.fixCourseV >= GYRO_COURSE_MIN_MPS &&
+                            tuneNow - navPuck.fixCourseAtMs <= GYRO_COURSE_FRESH_MS
+                    }
+                    navPuck.displayBearing = gh.update(dtEase.toDouble(), gyroRate, refBrg, navPuck.speed, env[0], env[1], cap, course).toFloat()
                     // The camera leads by the low-passed rate, inside the same envelope.
                     val lead = (gh.rate * CAM_GYRO_LEAD_S).coerceIn(-CAM_GYRO_LEAD_MAX_DEG, CAM_GYRO_LEAD_MAX_DEG)
                     val camRel = (app.vela.core.location.GyroHeading.delta(refBrg, gh.heading) + lead)
@@ -3618,7 +3847,7 @@ fun VelaMapView(
                         android.os.SystemClock.elapsedRealtime(), navPuck.progressM, navPuck.speed,
                         win, chordBrg, navPuck.displayBearing,
                         mapRef?.cameraPosition?.bearing ?: Double.NaN, dtE,
-                        gyroRate?.toFloat() ?: Float.NaN, navPuck.holdAtM,
+                        gyroRate?.toFloat() ?: Float.NaN, navPuck.holdAtM, navPuck.camChord,
                     )
                 }
                 navPuck.drawn = pt // the camera follows this smoothed point, not the raw fix
@@ -3945,6 +4174,8 @@ fun VelaMapView(
                         .getOrDefault(ROUTE_FREEFLOW)
                     val total = routeCum.last()
                     val prog = navPuck.progressM.coerceIn(0.0, total)
+                    // The turn arrows the car is on lose the part it has driven over.
+                    turnArrowCut.frame(style, prog)
                     val spans = routeSpansHolder.value
                     fun remap(lo: Double, hi: Double): List<Triple<Float, Float, Int>> {
                         val g0 = (lo / total).toFloat()
@@ -4143,8 +4374,8 @@ fun VelaMapView(
                         val c1 = cutHi[s]
                         val pc = if (c1 - c0 <= 1.0) 0f else ((prog - c0) / (c1 - c0)).toFloat().coerceIn(0.0001f, 0.9999f)
                         style.routeSet(cutLayerOf(s),
-                            PropertyFactory.lineGradient(routeGradient(pc, gInt, remap(c0, c1), driven, spans.isNotEmpty())),
-                            outline = routeOutlineGradient(pc, darkHolder.value),
+                            PropertyFactory.lineGradient(routeGradient(pc, gInt, remap(c0, c1), driven, spans.isNotEmpty(), soft = NAV_CUT_SOFT)),
+                            outline = routeOutlineGradient(pc, darkHolder.value, soft = NAV_CUT_SOFT),
                         )
                     }
                 }
@@ -4243,7 +4474,7 @@ fun VelaMapView(
                 // shut the other out: a pinch recognized first disables rotation until the fingers
                 // lift, and a rotation recognized first interrupts the pinch until its span has
                 // changed by 75 dp. A pinch that came first asks more twist before the map turns
-                // (TURN_START_PINCHING_DEG, the scale listener below), so a plain one stays put.
+                // (TURN_START_PINCHING_DEG, the zoom gesture's onZoomBegin), so a plain one stays put.
                 map.uiSettings.isDisableRotateWhenScaling = false
                 map.uiSettings.isIncreaseScaleThresholdWhenRotating = false
                 // Two-finger tilt was nearly impossible to trigger (user 2026-07-11): stock
@@ -4361,7 +4592,7 @@ fun VelaMapView(
                     // actually DRAWN there, icons only; when something is, nothing else can win.
                     val tapStyle = map.style
                     val bizIconLayers = if (tapStyle == null) emptyList() else (
-                        listOf(AMBIENT_LAYER) +
+                        listOf(AMBIENT_LAYER, OSM_STATIONS_LAYER) +
                             tapStyle.layers.map { l -> l.id }.filter { id -> id.startsWith("vela-places-") && !id.startsWith("vela-places-dots-") } +
                             OSM_POI_LAYERS
                         ).filter { id -> tapStyle.getLayer(id) != null }
@@ -4400,6 +4631,15 @@ fun VelaMapView(
                         .minByOrNull(::screenDist2)
                     // The stop wins only when it really is the icon under the finger.
                     val business = listOfNotNull(amb, hit).minByOrNull(::screenDist2)
+                    // A bike-share station competes the same way, with the businesses and the stop.
+                    val bikeHit = feats.filter { it.hasProperty(BikeShareMapLayer.KEY_PROP) }.minByOrNull(::screenDist2)
+                    if (bikeHit != null && (business == null || screenDist2(bikeHit) < screenDist2(business)) &&
+                        (gtfsStop == null || screenDist2(bikeHit) <= screenDist2(gtfsStop))
+                    ) {
+                        val key = bikeHit.getStringProperty(BikeShareMapLayer.KEY_PROP)
+                        bikeStationsNow.value.firstOrNull { it.key == key }
+                            ?.let { st -> bikeStationTap.value(st); return@handleTap true }
+                    }
                     if (gtfsStop != null && (business == null || screenDist2(gtfsStop) < screenDist2(business))) {
                         transitStopsNow.value.getOrNull(gtfsStop.getNumberProperty(TRANSIT_STOP_INDEX_PROP).toInt())
                             ?.let { st -> transitStopTap.value(st); return@handleTap true }
@@ -4516,14 +4756,15 @@ fun VelaMapView(
                 // our own programmatic framing) → drives "Search this area".
                 map.addOnCameraMoveStartedListener { reason ->
                     gestureMove[0] = reason ==
-                        MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE
+                        MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE || zoomSettling[0]
                     if (gestureMove[0]) MapPerf.gesture()
+                    if (zoomSettling[0]) return@addOnCameraMoveStartedListener
                     // The user grabbing the map is a signal in its own right — MapScreen uses it
                     // to drop the results sheet down out of the way (Google's behavior).
                     // A PINCH (or two-finger tilt) is NOT that signal: zooming while the free-drive
                     // follow is tracking you must keep tracking, just at the new zoom (user
                     // 2026-07-17 — same pan-vs-pinch split nav's onMove listener makes). By the
-                    // time the camera first moves, onScaleBegin/onShoveBegin has set the flag —
+                    // time the camera first moves, onZoomBegin/onShoveBegin has set the flag:
                     // the ordering the nav listener already relies on. gestureMove stays set
                     // either way so "Search this area" still keys off a zoom change.
                     if (gestureMove[0] && !scaling[0] && !shoving[0] && twoFingerMove[0] == 0f) userPan.value()
@@ -4539,7 +4780,7 @@ fun VelaMapView(
                         twoFingerMove[1] = 0f
                     }
                     // Detach on a genuine PAN — decided in onMove, NOT onMoveBegin: by the time
-                    // onMove fires, onScaleBegin has already set `scaling` for a pinch, so a pinch's
+                    // onMove fires, onZoomBegin has already set `scaling` for a pinch, so a pinch's
                     // incidental translation isn't mistaken for a pan (that misread is what made the
                     // camera detach + stop tracking the instant you zoomed). A pan drops the pinch
                     // zoom too, so a later Re-center returns to auto-zoom. navPanned is idempotent.
@@ -4580,40 +4821,8 @@ fun VelaMapView(
                         turnEnded[0] = !navModeHolder.value
                     }
                 })
-                map.addOnScaleListener(object : MapLibreMap.OnScaleListener {
-                    override fun onScaleBegin(detector: StandardScaleGestureDetector) {
-                        scaling[0] = true
-                        overviewLive[0] = false
-                        browseZoomGoal[0] = Double.NaN // fingers beat a pending locate-tap zoom
-                        val turn = map.gesturesManager.rotateGestureDetector
-                        if (!turn.isInProgress) turn.angleThreshold = TURN_START_PINCHING_DEG
-                    }
-                    // Capture the zoom CONTINUOUSLY (not only on end) so the override is set even
-                    // if the end callback is missed; we keep FOLLOWING at it and never detach.
-                    override fun onScale(detector: StandardScaleGestureDetector) {
-                        if (navModeHolder.value) {
-                            val cp = map.cameraPosition
-                            navUserZoom[0] = cp.zoom
-                            zoomOverride.value(true)
-                            // Flatten as the pinch zooms out, while it is happening: the ticker
-                            // stands aside during a gesture, and a tilted view of a whole city is
-                            // what stalls (navTiltCap).
-                            val cap = navTiltCap(cp.zoom)
-                            if (cp.tilt > cap + 0.5) runCatching {
-                                map.moveCamera(CameraUpdateFactory.tiltTo(cap))
-                                navTiltEase[0] = cap
-                            }
-                        }
-                    }
-                    override fun onScaleEnd(detector: StandardScaleGestureDetector) {
-                        if (navModeHolder.value) {
-                            navUserZoom[0] = map.cameraPosition.zoom
-                            zoomOverride.value(true)
-                        }
-                        scaling[0] = false
-                        map.gesturesManager.rotateGestureDetector.angleThreshold = TURN_START_DEG
-                    }
-                })
+                // Pinch zoom and one-finger zoom: set up with the touch listener (MapZoomGestures, or
+                // MapLibre's own with "Smooth zoom" off).
                 // Two-finger TILT (shove). Without this the nav ticker kept writing its own tilt
                 // every frame and the gesture jittered and lost (user 2026-07-15). The shove flag
                 // makes the ticker step aside like a pinch, and the resulting tilt sticks as an
@@ -4798,6 +5007,16 @@ fun VelaMapView(
                 // scrollBy / setZoom / setFocalBearing never report idle, runs the same work.
                 fun onCameraRest() {
                     idleEvents[0]++
+                    zoomSettling[0] = false
+                    // Bike-share twins in the open places tiles that loaded with this view: at most
+                    // every 3 s, or at once on a new whole zoom (new tiles).
+                    if (bikeStationsNow.value.isNotEmpty()) {
+                        val z = map.cameraPosition.zoom.toInt()
+                        if (z != lastBikeTwinZoom || android.os.SystemClock.uptimeMillis() - lastBikeTwinPassMs > 3_000) {
+                            lastBikeTwinZoom = z
+                            map.style?.let { st -> runCatching { hideBikeTwins(st, bikeStationsNow.value) } }
+                        }
+                    }
                     // "Keep north up": whatever turned the map (a restored camera, an animation that
                     // carried a bearing), it goes back to north once the camera rests. A following
                     // drive camera is left to its ticker, which eases to north itself.
@@ -5319,7 +5538,7 @@ fun VelaMapView(
         // unrelated recomposition (stale-flag flip, mute toggle) would re-inject a stale GPS
         // speed at high gain (undoing the accelerometer's braking) and re-open the blind
         // reckoning window; the miss branch would count phantom misses toward disengage.
-        val newFix = myLocation != null && myLocation !== navPuck.lastFixLoc
+        val newFix = navReengage.intValue >= 0 && myLocation != null && myLocation !== navPuck.lastFixLoc
         if (navMode && newFix && snap != null) {
             navPuck.lastFixLoc = myLocation
             // A fix lands about 150 ms after the GPS measured it (FixAge). Carried forward at its
@@ -5453,6 +5672,11 @@ fun VelaMapView(
                 navPuck.kalman.update(v.toDouble())
             }
             navPuck.speed = navPuck.kalman.speed
+            // The fix's own course, for the gyroscope arrow's finish out of a turn (GyroHeading).
+            if (myBearing != null && mySpeedRaw != null) {
+                navPuck.fixCourse = myBearing.toDouble(); navPuck.fixCourseV = mySpeedRaw.toDouble()
+                navPuck.fixCourseAtMs = now - fixAgeMs
+            }
             app.vela.diag.NavTrace.fix(now, m, navPuck.speed, fixAgeMs, accepted)
             if (accepted) navPuck.speedAtAccept = navPuck.speed
         } else if (navMode && newFix && navPuck.engaged) {
@@ -5580,6 +5804,7 @@ fun VelaMapView(
                 lastAppliedSpeedCams = null
                 lastAppliedTransitStops = null
                 lastTransitBusHidden = null
+                lastOsmStationsKey = null
                 origPoiTransitFilter = null
                 lastAppliedRouteLine = null
                 lastAppliedAlternates = null
@@ -6881,24 +7106,22 @@ PropertyFactory.iconPadding(2f),
         style.addSource(GeoJsonSource(TRANSIT_STOPS_SRC, GeoJsonOptions().withMaxZoom(18)))
         // Deliberately a touch smaller than the POI markers (stops are dense), but not tiny -
         // the first cut (0.62-1.2) read too small on device (user 2026-07-13).
-        // A station is drawn a quarter larger than a bus stop.
-        fun bySize(bus: Float) = Expression.match(
-            Expression.get("kind"), Expression.literal(bus),
-            Expression.stop("train", bus * 1.25f), Expression.stop("metro", bus * 1.25f),
-        )
-        val stopSize = Expression.interpolate(
-            Expression.linear(), Expression.zoom(),
-            Expression.stop(15f, bySize(0.78f)),
-            Expression.stop(17f, bySize(1.1f)),
-            Expression.stop(19f, bySize(1.4f)),
-        )
+        val stopSize = transitStopSize(1f)
         style.addLayer(
             SymbolLayer(TRANSIT_STOPS_LAYER, TRANSIT_STOPS_SRC).apply {
-                // One step closer than the stops are FETCHED (user 2026-09-22, Midtown at 1000 ft was
-                // a carpet of bus badges; Google holds them back too). The fetch still starts at
-                // TRANSIT_STOPS_MIN_ZOOM (15) on purpose: while stops are loaded the basemap's own
-                // OSM bus icons stay hidden, so z15 shows neither instead of the basemap's.
-                setMinZoom(16f)
+                // Bus stops one step closer than the stops are FETCHED (user 2026-09-22, Midtown at
+                // 1000 ft was a carpet of bus badges; Google holds them back too). The fetch still
+                // starts at TRANSIT_STOPS_MIN_ZOOM (15) on purpose: while stops are loaded the
+                // basemap's own OSM bus icons stay hidden, so z15 shows neither instead of the
+                // basemap's. Stations show from the fetch on (issue #999), where the basemap's own
+                // stations step aside for them.
+                setMinZoom(15f)
+                setFilter(
+                    Expression.any(
+                        Expression.neq(Expression.get("kind"), Expression.literal("bus")),
+                        Expression.gte(Expression.zoom(), Expression.literal(16f)),
+                    ),
+                )
                 setProperties(
                     // A station where a subway or a train calls wears its glyph; a bus stop the bus.
                     // Stations place first, so their names win a crowded corner (issue #900).
@@ -6933,16 +7156,57 @@ PropertyFactory.iconPadding(2f),
                     PropertyFactory.textColor("#7f8ba0"),
                     PropertyFactory.textHaloColor("#0e1626"),
                     PropertyFactory.textHaloWidth(1.1f),
-                    // Google-style: bare badges from z15, NAMES only from z17 (user 2026-07-13) -
+                    // Google-style: bare bus badges, their NAMES only from z17 (user 2026-07-13) -
                     // a stop every block meant a wall of gray text at street zoom. Opacity step,
                     // not a second layer: the label still participates in collision (textOptional
-                    // keeps the icon when a name can't fit), it's just invisible until close.
+                    // keeps the icon when a name can't fit), it's just invisible until close. A
+                    // station's name shows with its badge (issue #999).
                     PropertyFactory.textOpacity(
-                        Expression.step(Expression.zoom(), Expression.literal(0f), Expression.stop(17f, 1f)),
+                        Expression.step(
+                            Expression.zoom(),
+                            Expression.match(Expression.get("kind"), Expression.literal(0f), Expression.stop("train", 1f), Expression.stop("metro", 1f)),
+                            Expression.stop(17f, 1f),
+                        ),
                     ),
                 )
             },
         )
+    }
+    // Rail and subway stations from the basemap tiles, from z13 (issue #999). Liberty's own
+    // poi_transit layer matches a "rail" class the tiles never carry (they say "railway"), so no
+    // station was drawn below the stop badges' street zoom. Under the stop layer and above the
+    // ambient places, so a station wins a crowded corner over a shop or a landmark; it steps aside
+    // where the stop layer has stations of its own (applyData), and a tap opens it as a stop.
+    if (style.getLayer(OSM_STATIONS_LAYER) == null) basemapSrc(style)?.let { src ->
+        val metro = Expression.literal(PoiIcons.STOP_METRO_IMG)
+        val stations = SymbolLayer(OSM_STATIONS_LAYER, src).withSourceLayer("poi").apply {
+            setMinZoom(13f)
+            setFilter(osmStationsFilter(covered = false))
+            setProperties(
+                PropertyFactory.iconImage(
+                    Expression.match(
+                        Expression.get("subclass"), Expression.literal(PoiIcons.STOP_TRAIN_IMG),
+                        Expression.stop("subway", metro), Expression.stop("light_rail", metro), Expression.stop("monorail", metro),
+                    ),
+                ),
+                PropertyFactory.iconSize(osmStationSize(1f)),
+                // The busier station first: two points for one station (the Underground and the
+                // main line) collide, and the first placed is the one kept.
+                PropertyFactory.symbolSortKey(Expression.coalesce(Expression.toNumber(Expression.get("rank")), Expression.literal(99))),
+                PropertyFactory.iconPadding(2f),
+                PropertyFactory.textField(osmStationTextField()),
+                PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+                PropertyFactory.textSize(11f),
+                PropertyFactory.textMaxWidth(8f),
+                PropertyFactory.textOptional(true),
+                PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+                PropertyFactory.textOffset(arrayOf(0f, 1.1f)),
+                PropertyFactory.textColor("#7f8ba0"),
+                PropertyFactory.textHaloColor("#0e1626"),
+                PropertyFactory.textHaloWidth(1.1f),
+            )
+        }
+        if (style.getLayer(TRANSIT_STOPS_LAYER) != null) style.addLayerBelow(stations, TRANSIT_STOPS_LAYER) else style.addLayer(stations)
     }
     if (style.getSource(ACCURACY_SRC) == null) {
         style.addSource(GeoJsonSource(ACCURACY_SRC, GeoJsonOptions().withMaxZoom(14)))
@@ -7096,6 +7360,19 @@ private val NAV_XLABEL_OFFSETS = doubleArrayOf(1.0, 1.4, 1.8, 2.4, 3.0)
 // moved close to the route on purpose in 2026-09-16, because line-center placement had been putting
 // them a block away, and the fix for overlap is a few more meters, not the old behavior.
 private const val NAV_XLABEL_CLEAR_M = 44.0
+/** The cross-street bubbles' distances in meters ([NAV_XLABEL_OFFSET_M], [NAV_XLABEL_CLEAR_M],
+ *  [NAV_XLABEL_MIN_CLEAR_M], [NAV_XLABEL_AVOID_M]) fit the screen at town speed, about zoom 17.5.
+ *  Zoomed in past it they shrink with the zoom, to half at 18.5, so a bubble keeps its place on
+ *  screen: at fixed meters the camera's zoom-in before a turn pushed them off the sides (user
+ *  drive 2026-12-02). Zoomed out they stay as they are. */
+internal fun navXLabelScale(zoom: Double): Double =
+    if (app.vela.ui.AppTune.localOn("xlabelFixed")) 1.0 // dial: the fixed meters, for A/B
+    else Math.pow(2.0, NAV_XLABEL_REF_ZOOM - zoom).coerceIn(0.5, 1.0)
+private const val NAV_XLABEL_REF_ZOOM = 17.5
+/** The bubbles are placed again when [navXLabelScale] has moved this much, checked every
+ *  [NAV_XLABEL_RESCALE_MS]: the street shapes from the last pass are kept, so it is arithmetic. */
+private const val NAV_XLABEL_RESCALE_STEP = 0.08
+private const val NAV_XLABEL_RESCALE_MS = 500L
 private const val NAV_XLABEL_AVOID_M = 30.0 // a callout anchor no nearer a drawn light, stop sign or camera
 private const val NAV_XLABEL_MIN_CLEAR_M = 26.0 // below this the bubble would sit on the driven road
 
@@ -7138,6 +7415,7 @@ internal fun applyPoiTierFilters(style: StyleLayers, fuelOnly: Boolean) {
     )
     fun tier(id: String, lo: Int, hi: Int?) {
         val parts = mutableListOf(isPoint, Expression.gte(Expression.get("rank"), Expression.literal(lo)), Expression.not(veg))
+        if (poiTiersSkipBikeRental) parts += Expression.neq(Expression.get("class"), Expression.literal("bicycle_rental"))
         if (hi != null) parts += Expression.lt(Expression.get("rank"), Expression.literal(hi))
         if (osmHideBusiness) parts += Expression.not(Expression.`in`(Expression.get("class"), Expression.literal(OSM_BUSINESS_CLASSES)))
         if (osmPoiExclude.isNotEmpty()) parts += Expression.not(Expression.`in`(Expression.get("name"), Expression.literal(osmPoiExclude.toTypedArray<Any>())))
@@ -7295,7 +7573,9 @@ private fun addRouteBubbleImage(st: Style, id: String, fill: Int, edge: Int, d: 
     )
 }
 
-private fun navBubbleBitmap(dark: Boolean, d: Float, green: Boolean = false, blue: Boolean = false): android.graphics.Bitmap {
+/** The callout chip with its tail under the middle, or, with [tail] -1 or 1, under its left or right
+ *  end ([NAV_TURN_TAIL_DP] in from the edge), for a bubble that reaches right or left of its tail. */
+private fun navBubbleBitmap(dark: Boolean, d: Float, green: Boolean = false, blue: Boolean = false, tail: Int = 0): android.graphics.Bitmap {
     val w = (46 * d).toInt()
     val body = 26 * d
     val h = (body + 7 * d).toInt() // + tail
@@ -7307,11 +7587,15 @@ private fun navBubbleBitmap(dark: Boolean, d: Float, green: Boolean = false, blu
     val cx = w / 2f
     // One united path (chip + tail) so the outline strokes the whole teardrop cleanly.
     val p = android.graphics.Path().apply { addRoundRect(rect, r, r, android.graphics.Path.Direction.CW) }
-    val tail = android.graphics.Path().apply {
-        moveTo(cx - 5.5f * d, body - 2 * d); lineTo(cx + 5.5f * d, body - 2 * d)
-        lineTo(cx, h - inset); close()
+    val tailPath = android.graphics.Path().apply {
+        when {
+            tail < 0 -> { val x = NAV_TURN_TAIL_DP * d; moveTo(x, body - 2 * d); lineTo(x + 9 * d, body - 2 * d); lineTo(x, h - inset) }
+            tail > 0 -> { val x = w - NAV_TURN_TAIL_DP * d; moveTo(x - 9 * d, body - 2 * d); lineTo(x, body - 2 * d); lineTo(x, h - inset) }
+            else -> { moveTo(cx - 5.5f * d, body - 2 * d); lineTo(cx + 5.5f * d, body - 2 * d); lineTo(cx, h - inset) }
+        }
+        close()
     }
-    p.op(tail, android.graphics.Path.Op.UNION)
+    p.op(tailPath, android.graphics.Path.Op.UNION)
     val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = when {
@@ -7377,8 +7661,20 @@ private fun ensureNavShieldLayer(style: Style) {
 }
 
 private const val NAV_TURN_BUBBLE_IMG = "vela-nav-turn-bubble"
+private const val NAV_TURN_BUBBLE_R_IMG = "vela-nav-turn-bubble-r" // tail at its left end: reaches right
+private const val NAV_TURN_BUBBLE_L_IMG = "vela-nav-turn-bubble-l" // tail at its right end: reaches left
+// The side-tailed bubble's tail, in from its end: just past the 8 dp corner.
+private const val NAV_TURN_TAIL_DP = 9f
 private const val NAV_TURN_SRC = "vela-nav-turn-src"
 private const val NAV_TURN_LAYER = "vela-nav-turn"
+/** How far the turn bubble moves off a corner with a light, stop sign or camera on it, dp. */
+private const val NAV_TURN_NUDGE_DP = 32.0
+// The turn bubble's room check (turnCalloutSide): text padding and tail, the gap kept to the
+// screen's edge, how much more room its own side needs before it goes back, and how often.
+private const val NAV_TURN_BUBBLE_PAD_DP = 18f
+private const val NAV_TURN_EDGE_DP = 8f
+private const val NAV_TURN_BACK_SLACK_DP = 16f
+private const val NAV_TURN_SIDE_TICK_MS = 150L
 
 private var lastNavLabelKey: Any? = null // self-gate: (on, dark, exclude) - nulled on style reload
 
@@ -7399,7 +7695,7 @@ private val NAV_LABEL_SLOW_CLASSES = arrayOf("tertiary", "minor")
  *  T-junction endpoint within [touchM]), moved along the street by a rung of [NAV_XLABEL_OFFSETS] x
  *  [NAV_XLABEL_OFFSET_M], on whichever side gives the most clearance from the route, as (lng, lat). Null when the street does not meet the window.
  *  Planar maths at the window's latitude: at a few hundred meters the error is centimeters. */
-private fun crossLabelPoint(line: List<Pair<Double, Double>>, window: List<LatLng>, touchM: Double = 25.0, avoid: List<LatLng> = emptyList()): Pair<Double, Double>? {
+private fun crossLabelPoint(line: List<Pair<Double, Double>>, window: List<LatLng>, touchM: Double = 25.0, avoid: List<LatLng> = emptyList(), scale: Double = 1.0): Pair<Double, Double>? {
     if (line.size < 2 || window.size < 2) return null
     val k = Math.cos(Math.toRadians(window[0].lat)) * 111_320.0 // meters per degree of longitude
     val m = 111_320.0 // per degree of latitude
@@ -7458,23 +7754,23 @@ private fun crossLabelPoint(line: List<Pair<Double, Double>>, window: List<LatLn
     val ax = DoubleArray(avoid.size) { x(avoid[it].lng) }
     val ay = DoubleArray(avoid.size) { y(avoid[it].lat) }
     fun nearFurniture(qx: Double, qy: Double): Boolean {
-        for (i in ax.indices) if (Math.hypot(ax[i] - qx, ay[i] - qy) < NAV_XLABEL_AVOID_M) return true
+        for (i in ax.indices) if (Math.hypot(ax[i] - qx, ay[i] - qy) < NAV_XLABEL_AVOID_M * scale) return true
         return false
     }
     var best: Pair<Double, Double>? = null
     var bestClear = -1.0
     for (mult in NAV_XLABEL_OFFSETS) {
         for (side in intArrayOf(-1, 1)) {
-            val p = at(hitAt + side * NAV_XLABEL_OFFSET_M * mult)
+            val p = at(hitAt + side * NAV_XLABEL_OFFSET_M * mult * scale)
             if (nearFurniture(p.first, p.second)) continue
             val clear = distToWindow(p.first, p.second)
             if (clear > bestClear) { bestClear = clear; best = p }
         }
-        if (bestClear >= NAV_XLABEL_CLEAR_M) break
+        if (bestClear >= NAV_XLABEL_CLEAR_M * scale) break
     }
     // No room on either side: no callout. A bubble that clips the road you are driving is worse
     // than a missing street name (user 2026-09-17).
-    if (bestClear < NAV_XLABEL_MIN_CLEAR_M) return null
+    if (bestClear < NAV_XLABEL_MIN_CLEAR_M * scale) return null
     val pick = best ?: return null
     return (pick.first / k) to (pick.second / m)
 }
@@ -7627,6 +7923,7 @@ private fun applyPlaceLabelLanguage(style: StyleLayers) {
     PLACE_LABEL_LAYERS.forEach { id ->
         runCatching { style.getLayer(id)?.setProperties(PropertyFactory.textField(if (id in LINE_PLACED_LABEL_LAYERS) line else point)) }
     }
+    runCatching { style.getLayer(OSM_STATIONS_LAYER)?.setProperties(PropertyFactory.textField(osmStationTextField())) }
 }
 
 /** The tier filter plus "not behind the puck": every callout carries its own distance along the
@@ -7828,13 +8125,27 @@ private fun ensureNavRoadLabels(style: Style, on: Boolean, dark: Boolean, densit
             ),
         )
     }
-    // The blue twin, for the street the next turn enters (user 2026-10-02).
+    // The blue twin, for the street the next turn enters (user 2026-10-02), and its two side-tailed
+    // forms (TurnCallout.side), which stretch only on the far side of the tail.
     style.addImage(
         NAV_TURN_BUBBLE_IMG, navBubbleBitmap(dark, d, blue = true),
         listOf(
             org.maplibre.android.maps.ImageStretches(r + d, cx - 7 * d),
             org.maplibre.android.maps.ImageStretches(cx + 7 * d, w - r - d),
         ),
+        listOf(org.maplibre.android.maps.ImageStretches(r + d, body - r - d)),
+        org.maplibre.android.maps.ImageContent(6 * d, 3 * d, w - 6 * d, body - 3 * d),
+    )
+    val tailX = NAV_TURN_TAIL_DP * d
+    style.addImage(
+        NAV_TURN_BUBBLE_R_IMG, navBubbleBitmap(dark, d, blue = true, tail = -1),
+        listOf(org.maplibre.android.maps.ImageStretches(tailX + 11 * d, w - r - d)),
+        listOf(org.maplibre.android.maps.ImageStretches(r + d, body - r - d)),
+        org.maplibre.android.maps.ImageContent(6 * d, 3 * d, w - 6 * d, body - 3 * d),
+    )
+    style.addImage(
+        NAV_TURN_BUBBLE_L_IMG, navBubbleBitmap(dark, d, blue = true, tail = 1),
+        listOf(org.maplibre.android.maps.ImageStretches(r + d, w - tailX - 11 * d)),
         listOf(org.maplibre.android.maps.ImageStretches(r + d, body - r - d)),
         org.maplibre.android.maps.ImageContent(6 * d, 3 * d, w - 6 * d, body - 3 * d),
     )
@@ -7851,10 +8162,28 @@ private fun ensureNavRoadLabels(style: Style, on: Boolean, dark: Boolean, densit
                 PropertyFactory.textPitchAlignment(Property.TEXT_PITCH_ALIGNMENT_VIEWPORT),
                 PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
                 PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
-                PropertyFactory.iconImage(NAV_TURN_BUBBLE_IMG),
+                // The bubble reaches away from the turn (TurnCallout.side), its tail's tip on the
+                // anchor: 3 dp in from the text's edge, about 0.22 em at this size.
+                PropertyFactory.iconImage(
+                    Expression.match(
+                        Expression.get("side"), Expression.literal(NAV_TURN_BUBBLE_IMG),
+                        Expression.stop(TurnCallout.RIGHT, NAV_TURN_BUBBLE_R_IMG), Expression.stop(TurnCallout.LEFT, NAV_TURN_BUBBLE_L_IMG),
+                    ),
+                ),
                 PropertyFactory.iconTextFit(Property.ICON_TEXT_FIT_BOTH),
-                PropertyFactory.textAnchor(Property.TEXT_ANCHOR_BOTTOM),
-                PropertyFactory.textOffset(arrayOf(0f, -0.9f)),
+                PropertyFactory.textAnchor(
+                    Expression.match(
+                        Expression.get("side"), Expression.literal(Property.TEXT_ANCHOR_BOTTOM),
+                        Expression.stop(TurnCallout.RIGHT, Property.TEXT_ANCHOR_BOTTOM_LEFT), Expression.stop(TurnCallout.LEFT, Property.TEXT_ANCHOR_BOTTOM_RIGHT),
+                    ),
+                ),
+                PropertyFactory.textOffset(
+                    Expression.match(
+                        Expression.get("side"), Expression.literal(arrayOf(0f, -0.9f)),
+                        Expression.stop(TurnCallout.RIGHT, Expression.literal(arrayOf(-0.22f, -0.9f))),
+                        Expression.stop(TurnCallout.LEFT, Expression.literal(arrayOf(0.22f, -0.9f))),
+                    ),
+                ),
                 PropertyFactory.textMaxWidth(12f),
                 // Like the exit callout, it never yields: it names the next thing you do.
                 PropertyFactory.iconAllowOverlap(true),
@@ -8009,10 +8338,110 @@ private fun turnArrowHeadSize(): Expression {
     return Expression.interpolate(Expression.linear(), Expression.zoom(), *stops)
 }
 
-private fun ensureTurnArrows(style: Style, arrows: List<app.vela.core.nav.TurnArrowGeometry.Arrow>) {
+// The arrows the car can be on, the one it is driving through and the next, each come from a
+// source of their own with line metrics, so the drive ticker cuts the shaft at the car with a
+// paint change (SPEC 4.7, Turn arrows). The rest share TURN_ARROW_SRC.
+private const val TURN_ARROW_NEAR = 2
+private fun turnArrowNearSrc(i: Int) = "vela-turn-arrows-near$i-src"
+private fun turnArrowNearIds(i: Int) = listOf(TURN_ARROW_CASING_LAYER, TURN_ARROW_HEAD_CASING_LAYER, TURN_ARROW_LAYER, TURN_ARROW_HEAD_LAYER).map { "$it-near$i" }
+// A slot given a new arrow stays hidden this long, while the shared source still draws that
+// arrow, so the slot never shows the arrow it held before its new one is tiled.
+private const val TURN_ARROW_SHOW_MS = 250L
+// Gradient texels along a shaft: the cut moves in steps of a 60 m arrow / 256, about 0.25 m.
+private const val TURN_ARROW_TEXELS = 256
+
+/** A near arrow's shaft: clear before [f], the part the car has driven over, [color] after. */
+private fun turnArrowCutGradient(f: Float, color: Int): Expression =
+    Expression.step(Expression.lineProgress(), Expression.color(if (f <= 0f) color else android.graphics.Color.TRANSPARENT),
+        Expression.stop(f.coerceIn(0.0001f, 0.9999f), Expression.color(color)))
+
+/**
+ * The near arrow slots: which arrow each holds, whether it is still waiting to be shown
+ * ([TURN_ARROW_SHOW_MS]), and the texel it was last cut at. An arrow keeps its slot from one
+ * rebuild to the next, so the arrow the car is driving through is never moved between sources.
+ */
+private class TurnArrowCut {
+    val arrows = arrayOfNulls<app.vela.core.nav.TurnArrowGeometry.Arrow>(TURN_ARROW_NEAR)
+    val pending = BooleanArray(TURN_ARROW_NEAR)
+    // -2 not painted since shown or seated, -1 whole, 0 until TURN_ARROW_TEXELS cut, TURN_ARROW_TEXELS gone.
+    val painted = IntArray(TURN_ARROW_NEAR) { -2 }
+    var rest: List<app.vela.core.nav.TurnArrowGeometry.Arrow> = emptyList()
+    var style: Style? = null
+    // The car's last meters along the drawn line, for painting a slot outside the ticker.
+    var lastM = Double.NaN
+
+    fun anyPending(): Boolean = pending.any { it }
+
+    fun reset(s: Style?) {
+        arrows.fill(null); pending.fill(false); painted.fill(-2); rest = emptyList(); style = s; lastM = Double.NaN
+    }
+
+    /** Per drive frame: cut each shown slot at [alongM], only when its texel changed. */
+    fun frame(style: Style, alongM: Double) {
+        lastM = alongM
+        if (style !== this.style) return
+        for (i in 0 until TURN_ARROW_NEAR) {
+            val a = arrows[i] ?: continue
+            if (pending[i]) continue
+            val f = a.fraction(alongM)
+            val texel = when { f <= 0.0 -> -1; f >= 1.0 -> TURN_ARROW_TEXELS; else -> (f * TURN_ARROW_TEXELS).toInt() }
+            if (texel == painted[i]) continue
+            paint(style, i, texel, f.toFloat())
+        }
+    }
+
+    /** Paints slot [i] at the car's last position whatever it last showed. */
+    fun repaint(style: Style, i: Int) {
+        val a = arrows[i] ?: return
+        val f = if (lastM.isNaN()) 0.0 else a.fraction(lastM)
+        val texel = when { f <= 0.0 -> -1; f >= 1.0 -> TURN_ARROW_TEXELS; else -> (f * TURN_ARROW_TEXELS).toInt() }
+        painted[i] = -2
+        paint(style, i, texel, f.toFloat())
+    }
+
+    private fun paint(style: Style, i: Int, texel: Int, f: Float) {
+        val ids = turnArrowNearIds(i)
+        if (texel >= TURN_ARROW_TEXELS) {
+            for (id in ids) style.getLayer(id)?.setProperties(PropertyFactory.visibility(Property.NONE))
+        } else {
+            if (painted[i] == -2 || painted[i] >= TURN_ARROW_TEXELS) {
+                for (id in ids) style.getLayer(id)?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
+            }
+            val cut = if (texel < 0) 0f else f
+            style.getLayer(ids[0])?.setProperties(PropertyFactory.lineGradient(turnArrowCutGradient(cut, android.graphics.Color.parseColor(TURN_ARROW_EDGE))))
+            style.getLayer(ids[2])?.setProperties(PropertyFactory.lineGradient(turnArrowCutGradient(cut, android.graphics.Color.WHITE)))
+        }
+        painted[i] = texel
+    }
+
+    /** Shows the slots given an arrow at the last rebuild and drops those arrows from the shared source. */
+    fun showPending(style: Style) {
+        if (style !== this.style) return
+        for (i in 0 until TURN_ARROW_NEAR) if (pending[i]) { pending[i] = false; repaint(style, i) }
+        (style.getSource(TURN_ARROW_SRC) as? GeoJsonSource)?.setGeoJson(turnArrowFeatures(rest))
+    }
+}
+
+private fun turnArrowFeatures(arrows: List<app.vela.core.nav.TurnArrowGeometry.Arrow>): FeatureCollection =
+    FeatureCollection.fromFeatures(arrows.flatMap { a ->
+        val line = Feature.fromGeometry(LineString.fromLngLats(a.points.map { Point.fromLngLat(it.lng, it.lat) }))
+        val end = a.points.last()
+        val head = Feature.fromGeometry(Point.fromLngLat(end.lng, end.lat)).apply {
+            addBooleanProperty("head", true); addNumberProperty("bearing", a.endBearingDeg)
+        }
+        listOf(line, head)
+    })
+
+private fun sameArrow(a: app.vela.core.nav.TurnArrowGeometry.Arrow, b: app.vela.core.nav.TurnArrowGeometry.Arrow) =
+    kotlin.math.abs(a.fromM - b.fromM) < 0.01 && kotlin.math.abs(a.toM - b.toM) < 0.01 && a.points.size == b.points.size &&
+        a.points.last() == b.points.last()
+
+private fun ensureTurnArrows(style: Style, arrows: List<app.vela.core.nav.TurnArrowGeometry.Arrow>, cut: TurnArrowCut) {
+    if (cut.style !== style) cut.reset(style)
     if (style.getSource(TURN_ARROW_SRC) == null) {
         if (arrows.isEmpty()) return
         style.addSource(GeoJsonSource(TURN_ARROW_SRC))
+        for (i in 0 until TURN_ARROW_NEAR) style.addSource(GeoJsonSource(turnArrowNearSrc(i), GeoJsonOptions().withLineMetrics(true)))
         if (style.getImage(TURN_ARROW_HEAD_IMG) == null) style.addImage(TURN_ARROW_HEAD_IMG, turnArrowHeadBitmap(edge = false))
         if (style.getImage(TURN_ARROW_HEAD_CASING_IMG) == null) style.addImage(TURN_ARROW_HEAD_CASING_IMG, turnArrowHeadBitmap(edge = true))
     }
@@ -8025,19 +8454,21 @@ private fun ensureTurnArrows(style: Style, arrows: List<app.vela.core.nav.TurnAr
     val routeTop = layers.indexOfLast { it.id.startsWith("vela-route") && it !is SymbolLayer }
     val mine = layers.indexOfFirst { it.id == TURN_ARROW_CASING_LAYER }
     if (mine < 0 || (routeTop >= 0 && mine < routeTop)) {
-        for (id in listOf(TURN_ARROW_HEAD_LAYER, TURN_ARROW_LAYER, TURN_ARROW_HEAD_CASING_LAYER, TURN_ARROW_CASING_LAYER)) runCatching { style.removeLayer(id) }
+        val nearIds = (0 until TURN_ARROW_NEAR).map { turnArrowNearIds(it) }
+        for (id in listOf(TURN_ARROW_HEAD_LAYER, TURN_ARROW_LAYER, TURN_ARROW_HEAD_CASING_LAYER, TURN_ARROW_CASING_LAYER) + nearIds.flatten()) {
+            runCatching { style.removeLayer(id) }
+        }
         // Round caps: a soft tail, and the shaft's end tucks under the head. Opaque edge: the
-        // shaft's and the head's edges overlap at the joint and must not darken there.
-        val casing = LineLayer(TURN_ARROW_CASING_LAYER, TURN_ARROW_SRC).withProperties(
-            PropertyFactory.lineColor(TURN_ARROW_EDGE), PropertyFactory.lineWidth(turnArrowCasingWidth()),
+        // shaft's and the head's edges overlap at the joint and must not darken there. A near
+        // slot's shaft is colored by its cut gradient and starts hidden.
+        fun shaft(id: String, src: String, color: String, width: Expression, near: Boolean) = LineLayer(id, src).withProperties(
+            if (near) PropertyFactory.lineGradient(turnArrowCutGradient(0f, android.graphics.Color.parseColor(color))) else PropertyFactory.lineColor(color),
+            PropertyFactory.lineWidth(width),
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND), PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
-        ).apply { minZoom = 14f }
-        val body = LineLayer(TURN_ARROW_LAYER, TURN_ARROW_SRC).withProperties(
-            PropertyFactory.lineColor("#FFFFFF"), PropertyFactory.lineWidth(turnArrowBodyWidth()),
-            PropertyFactory.lineCap(Property.LINE_CAP_ROUND), PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            PropertyFactory.visibility(if (near) Property.NONE else Property.VISIBLE),
         ).apply { minZoom = 14f }
         val padDp = TURN_ARROW_HEAD_PAD_DP + turnArrowHeadEdgeDp()
-        fun head(id: String, img: String) = SymbolLayer(id, TURN_ARROW_SRC)
+        fun head(id: String, img: String, src: String = TURN_ARROW_SRC, near: Boolean = false) = SymbolLayer(id, src)
             .withFilter(Expression.eq(Expression.get("head"), Expression.literal(true)))
             .withProperties(
                 PropertyFactory.iconImage(img),
@@ -8049,26 +8480,48 @@ private fun ensureTurnArrows(style: Style, arrows: List<app.vela.core.nav.TurnAr
                 PropertyFactory.iconOffset(arrayOf(0f, padDp + TURN_ARROW_HEAD_TUCK_DP)),
                 PropertyFactory.iconAllowOverlap(true), PropertyFactory.iconIgnorePlacement(true),
                 PropertyFactory.iconSize(turnArrowHeadSize()),
+                PropertyFactory.visibility(if (near) Property.NONE else Property.VISIBLE),
             ).apply { minZoom = 14f }
-        val headCasing = head(TURN_ARROW_HEAD_CASING_LAYER, TURN_ARROW_HEAD_CASING_IMG)
-        val headFill = head(TURN_ARROW_HEAD_LAYER, TURN_ARROW_HEAD_IMG)
-        // Edge, head edge, white shaft, white head: the head's edge lies under the white shaft, so
-        // no dark line crosses the joint.
-        val above = layers.getOrNull(routeTop)?.id
-        if (above != null) {
-            style.addLayerAbove(casing, above); style.addLayerAbove(headCasing, casing.id)
-            style.addLayerAbove(body, headCasing.id); style.addLayerAbove(headFill, body.id)
-        } else { style.addLayer(casing); style.addLayer(headCasing); style.addLayer(body); style.addLayer(headFill) }
+        // Every edge, then every head edge, every white shaft, every white head, the near slots'
+        // with the shared source's: the head's edge lies under the white shaft, so no dark line
+        // crosses the joint, and no arrow's edge draws over another's white where two overlap.
+        val ordered = ArrayList<org.maplibre.android.style.layers.Layer>()
+        ordered += shaft(TURN_ARROW_CASING_LAYER, TURN_ARROW_SRC, TURN_ARROW_EDGE, turnArrowCasingWidth(), near = false)
+        for (i in 0 until TURN_ARROW_NEAR) ordered += shaft(nearIds[i][0], turnArrowNearSrc(i), TURN_ARROW_EDGE, turnArrowCasingWidth(), near = true)
+        ordered += head(TURN_ARROW_HEAD_CASING_LAYER, TURN_ARROW_HEAD_CASING_IMG)
+        for (i in 0 until TURN_ARROW_NEAR) ordered += head(nearIds[i][1], TURN_ARROW_HEAD_CASING_IMG, turnArrowNearSrc(i), near = true)
+        ordered += shaft(TURN_ARROW_LAYER, TURN_ARROW_SRC, "#FFFFFF", turnArrowBodyWidth(), near = false)
+        for (i in 0 until TURN_ARROW_NEAR) ordered += shaft(nearIds[i][2], turnArrowNearSrc(i), "#FFFFFF", turnArrowBodyWidth(), near = true)
+        ordered += head(TURN_ARROW_HEAD_LAYER, TURN_ARROW_HEAD_IMG)
+        for (i in 0 until TURN_ARROW_NEAR) ordered += head(nearIds[i][3], TURN_ARROW_HEAD_IMG, turnArrowNearSrc(i), near = true)
+        var prev = layers.getOrNull(routeTop)?.id
+        for (l in ordered) { if (prev != null) style.addLayerAbove(l, prev) else style.addLayer(l); prev = l.id }
+        // Seated again, the shown slots start hidden: paint them now, the car may be parked.
+        for (i in 0 until TURN_ARROW_NEAR) if (!cut.pending[i] && cut.arrows[i] != null) cut.repaint(style, i)
     }
-    val features = arrows.flatMap { a ->
-        val line = Feature.fromGeometry(LineString.fromLngLats(a.points.map { Point.fromLngLat(it.lng, it.lat) }))
-        val end = a.points.last()
-        val head = Feature.fromGeometry(Point.fromLngLat(end.lng, end.lat)).apply {
-            addBooleanProperty("head", true); addNumberProperty("bearing", a.endBearingDeg)
-        }
-        listOf(line, head)
+    // The first TURN_ARROW_NEAR arrows go to the near slots, an arrow already in one keeping it.
+    val near = arrows.take(TURN_ARROW_NEAR)
+    val next = arrayOfNulls<app.vela.core.nav.TurnArrowGeometry.Arrow>(TURN_ARROW_NEAR)
+    for (i in 0 until TURN_ARROW_NEAR) cut.arrows[i]?.let { held -> next[i] = near.firstOrNull { sameArrow(it, held) } }
+    for (a in near) if (next.none { it != null && sameArrow(it, a) }) {
+        val free = (0 until TURN_ARROW_NEAR).firstOrNull { next[it] == null } ?: break
+        next[free] = a
     }
-    (style.getSource(TURN_ARROW_SRC) as? GeoJsonSource)?.setGeoJson(FeatureCollection.fromFeatures(features))
+    for (i in 0 until TURN_ARROW_NEAR) {
+        val held = cut.arrows[i]
+        val a = next[i]
+        if (held != null && a != null && sameArrow(held, a)) { cut.arrows[i] = a; continue }
+        // A new arrow, or none: hidden until it is tiled (showPending), its old one gone at once.
+        for (id in turnArrowNearIds(i)) style.getLayer(id)?.setProperties(PropertyFactory.visibility(Property.NONE))
+        (style.getSource(turnArrowNearSrc(i)) as? GeoJsonSource)?.setGeoJson(turnArrowFeatures(listOfNotNull(a)))
+        cut.arrows[i] = a
+        cut.pending[i] = a != null
+        cut.painted[i] = -2
+    }
+    cut.rest = arrows.drop(TURN_ARROW_NEAR)
+    // Until a slot shows its arrow, the shared source draws it as well.
+    val shared = cut.rest + (0 until TURN_ARROW_NEAR).filter { cut.pending[it] }.mapNotNull { cut.arrows[it] }
+    (style.getSource(TURN_ARROW_SRC) as? GeoJsonSource)?.setGeoJson(turnArrowFeatures(shared))
     android.util.Log.i("VelaTurnArrows", "set ${arrows.size} arrow(s), seated ${if (mine < 0 || (routeTop >= 0 && mine < routeTop)) "now" else "before"}")
 }
 
@@ -8437,16 +8890,16 @@ private const val SAT_DEEP_SRC = "vela-sat-deep-src" // suffixed with the provid
 // rather than 404s, so the fallback never paints holes; true 404s (open ocean) fall back to the
 // overzoomed parent tile like any failed raster fetch.
 private const val SAT_G_TILES = "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"
-private const val SAT_DEEP_MIN_ZOOM = 18.6f // = the cross-fade's first stop; below it the layer was invisible yet loading tiles
 
 /** The deep-imagery layer for the current area: Esri at its probed native max level, or the Google
  *  fallback to z21. The source id carries provider+level, so moving between areas with different
  *  coverage tears the stale source down instead of stretching its old cap. Idempotent like
  *  [ensureSatellite]; `deep == 0` (or satellite off) removes everything. */
 private fun ensureSatelliteDeep(style: Style, on: Boolean, deep: Int) {
+    val google = deep < 0
     val wantId = when {
         !on || deep == 0 -> null
-        deep == -1 -> "$SAT_DEEP_SRC-g"
+        google -> "$SAT_DEEP_SRC-g$deep"
         else -> "$SAT_DEEP_SRC-esri-$deep"
     }
     val current = style.getLayer(SAT_DEEP_LAYER)
@@ -8456,8 +8909,10 @@ private fun ensureSatelliteDeep(style: Style, on: Boolean, deep: Int) {
     style.sources.filter { it.id.startsWith(SAT_DEEP_SRC) }.forEach { runCatching { style.removeSource(it) } }
     if (wantId == null) return
     val base = style.getLayer(SAT_LAYER) ?: return // base imagery must exist to sit on
-    val tiles = if (deep == -1) SAT_G_TILES else SAT_TILES
-    val max = if (deep == -1) 21f else deep.toFloat()
+    val tiles = if (google) SAT_G_TILES else SAT_TILES
+    // Google to z21; Esri at its own level, which MapLibre stretches past it.
+    val max = if (google) 21f else deep.toFloat()
+    val (fadeFrom, fadeTo) = SatDeep.fade(deep)
     style.addSource(RasterSource(wantId, TileSet("2.2.0", tiles).apply { maxZoom = max }, 256))
     val layer = RasterLayer(SAT_DEEP_LAYER, wantId).withProperties(
         // Same dim + desaturate as the base imagery so labels stay readable (see ensureSatellite).
@@ -8468,15 +8923,18 @@ private fun ensureSatelliteDeep(style: Style, on: Boolean, deep: Int) {
         // mosaic, so the handover is an era/lighting flip in the data itself - Google's app has
         // the same seam and hides it exactly this way. Below the fade the base (era A) shows
         // through; by z19.6 the deep capture (era B) fully owns the view.
+        // Where Esri stops at 17 or 18 (issue #1018) the fade sits lower and ends by the zoom the
+        // base asks for the missing level, and Esri's own last level stretched needs none.
         PropertyFactory.rasterOpacity(
-            Expression.interpolate(
+            if (fadeTo > fadeFrom) Expression.interpolate(
                 Expression.linear(), Expression.zoom(),
-                Expression.stop(18.6f, 0f),
-                Expression.stop(19.6f, 1f),
-            ),
+                Expression.stop(fadeFrom, 0f),
+                Expression.stop(fadeTo, 1f),
+            ) else Expression.literal(1f),
         ),
     )
-    layer.minZoom = SAT_DEEP_MIN_ZOOM
+    // The fade's first stop: below it the layer would be invisible yet loading tiles.
+    layer.minZoom = fadeFrom
     style.addLayerAbove(layer, base.id)
 }
 
@@ -8504,6 +8962,9 @@ private fun transitPreviewCoords(itin: app.vela.core.model.TransitItinerary?): L
  *  camera framing during step-by-step transit nav (issue #232). Null/empty = no geometry. */
 private fun transitLegCoords(itin: app.vela.core.model.TransitItinerary?, leg: Int): List<LatLng>? {
     val s = itin?.steps?.getOrNull(leg) ?: return null
+    // A bike-share ride is framed by its path: its two stations alone leave the streets between
+    // them off screen.
+    if (s.mode == app.vela.core.model.TransitMode.BIKE_SHARE) TransitShapes.of(s)?.let { return it }
     return if (s.mode == app.vela.core.model.TransitMode.WALK) {
         listOfNotNull(s.walkFrom, s.walkTo)
     } else {
@@ -8557,7 +9018,8 @@ private fun ensureTransitPreview(style: Style, itin: app.vela.core.model.Transit
                 s.alightStop?.location?.let { add(it) }
             }
             if (pts.size >= 2) {
-                val color = s.line?.colorHex?.takeIf { it.startsWith("#") } ?: TRANSIT_PREV_FALLBACK_COLOR
+                val color = s.line?.colorHex?.takeIf { it.startsWith("#") }
+                    ?: if (s.mode == app.vela.core.model.TransitMode.BIKE_SHARE) TRANSIT_PREV_BIKE_SHARE_COLOR else TRANSIT_PREV_FALLBACK_COLOR
                 // The ride's real path where one is known (issue #677), else straight lines through
                 // the stops. The stop dots below stay on the stops either way.
                 val line = TransitShapes.of(s) ?: pts
@@ -8920,87 +9382,10 @@ private fun ensureShapeDraft(style: Style, draft: app.vela.core.model.MapShape?,
 private fun firstSymbolLayerId(style: Style): String? =
     style.layers.firstOrNull { it is SymbolLayer }?.id
 
-/**
- * Residential streets, wider and named earlier (user 2026-09-18).
- *
- * The style Vela renders is OpenFreeMap's Liberty, where a minor road is invisible below z13.5,
- * 2.5 px at z14, and its NAME does not place until z15. Beside Google at the same visible area the
- * town reads as a sketch: the grid is there but thin, and you have to zoom another step to find out
- * what any of it is called. Remember that our zoom number reads about one lower than Google's for
- * the same extent (512 px tiles), so "z14 here" is their z15.
- *
- * Two levers, both needed. Wider lines make the grid legible sooner; the label minzoom is what
- * actually puts names on it, since a symbol layer draws nothing above its own floor however fat the
- * line underneath is. Paths keep their higher floor: a trail name at town zoom is clutter.
- *
- * This costs frames - every label is glyph layout plus a collision pass over four anchors - so it
- * is the kind of change to check with `scripts/map-fps.sh` if a dense city starts feeling worse.
- */
-/**
- * ROADS AT THEIR REAL WIDTH (user 2026-10-03, "Google's streets are so much fatter"). Liberty grows a
- * road's line 1.2x per zoom level while the map itself doubles, so the closer you zoom the thinner
- * every street gets next to the buildings beside it. Measured on a 4a against Google Maps at the same
- * visible area in a downtown grid: Google's streets about 45 px across at a scale where a block is
- * about 400 px, near the street's true width; Liberty's minor road a third of that.
- *
- * Each class gets a real-world width ([ROAD_WIDTH_M]) drawn at whichever is wider, that or Liberty's
- * own line (so the overview zooms are unchanged), capped at [ROAD_WIDTH_CAP_DP]. Meters become dp
- * at 40 degrees latitude (MapLibre's 512 px tiles: 78271.517 x cos(lat) / 2^z meters per dp); a
- * style expression cannot read the latitude, and 40 is the middle of where most people live. A
- * casing keeps Liberty's border (casing minus fill) around the wider fill. Roads, bridges and tunnels
- * of a class share one curve, so a bridge never pinches the road it carries. The minor street name
- * floor stays at 13.5 (2026-09-18). `roadWidthScale` (calibration dial or `debug.vela.tune`) scales
- * the real widths; 0 puts Liberty's back.
- */
-private val ROAD_BASE = mapOf(
-    // Liberty's own curves (exponential 1.2), fill then casing. "minor" is "street" on bridges.
-    // Minor: the 2026-09-18 curve (visible from z12.5, fatter through the town zooms), not Liberty's.
-    "minor" to (floatArrayOf(12.5f, 0f, 13f, 1.6f, 14f, 4f, 16f, 9f, 20f, 18f) to floatArrayOf(12f, 0.8f, 13f, 2.4f, 14f, 6f, 16f, 11.5f, 20f, 20f)),
-    "service_track" to (floatArrayOf(15.5f, 0f, 16f, 2f, 20f, 7.5f) to floatArrayOf(15f, 1f, 16f, 4f, 20f, 11f)),
-    "link" to (floatArrayOf(12.5f, 0f, 13f, 1.5f, 14f, 2.5f, 20f, 11.5f) to floatArrayOf(12f, 1f, 13f, 3f, 14f, 4f, 20f, 15f)),
-    "motorway_link" to (floatArrayOf(12.5f, 0f, 13f, 1.5f, 14f, 2.5f, 20f, 11.5f) to floatArrayOf(12f, 1f, 13f, 3f, 14f, 4f, 20f, 15f)),
-    "secondary_tertiary" to (floatArrayOf(6.5f, 0f, 8f, 0.5f, 20f, 13f) to floatArrayOf(8f, 1.5f, 20f, 17f)),
-    "trunk_primary" to (floatArrayOf(5f, 0f, 7f, 1f, 20f, 18f) to floatArrayOf(5f, 0.4f, 6f, 0.7f, 7f, 1.75f, 20f, 22f)),
-    "motorway" to (floatArrayOf(5f, 0f, 7f, 1f, 20f, 18f) to floatArrayOf(5f, 0.4f, 6f, 0.7f, 7f, 1.75f, 20f, 22f)),
-)
-/** Typical carriageway width per class, meters. */
-private val ROAD_WIDTH_M = mapOf(
-    "minor" to 10.0, "service_track" to 3.5, "link" to 8.0, "motorway_link" to 8.0,
-    "secondary_tertiary" to 13.0, "trunk_primary" to 17.0, "motorway" to 22.0,
-)
-/** One carriageway of a divided road (OMT `oneway` set), meters. Minor and service roads keep their
- *  width: a one-way street there is a whole street, not half a road. */
-private val ROAD_ONEWAY_WIDTH_M = mapOf(
-    "link" to 6.0, "motorway_link" to 6.0,
-    "secondary_tertiary" to 9.0, "trunk_primary" to 11.0, "motorway" to 13.0,
-)
-private val ROAD_WIDTH_CAP_DP = mapOf(
-    "minor" to 34.0, "service_track" to 14.0, "link" to 28.0, "motorway_link" to 28.0,
-    "secondary_tertiary" to 42.0, "trunk_primary" to 52.0, "motorway" to 62.0,
-)
-
 /** Street-name spacing along a line (Liberty leaves MapLibre's 250): at 250 most blocks of a town
  *  grid carried no name at street zoom while Google names every street; 140 names each block's street
  *  once or twice without repeating it down the screen (4a, 2026-10-03). */
 private const val ROAD_NAME_SPACING_PX = 140.0
-
-private fun expInterp(stops: FloatArray, z: Double, base: Double = 1.2): Double {
-    if (z <= stops[0]) return stops[1].toDouble()
-    var i = 0
-    while (i + 2 < stops.size) {
-        val z0 = stops[i].toDouble(); val v0 = stops[i + 1].toDouble()
-        val z1 = stops[i + 2].toDouble(); val v1 = stops[i + 3].toDouble()
-        if (z <= z1) {
-            val t = (Math.pow(base, z - z0) - 1) / (Math.pow(base, z1 - z0) - 1)
-            return v0 + (v1 - v0) * t
-        }
-        i += 2
-    }
-    return stops[stops.size - 1].toDouble()
-}
-
-/** Meters per dp at zoom 0 and 40 degrees latitude (MapLibre's 512 px tiles), see [widenStreets]. */
-private val M_PER_DP_Z0 = 78271.517 * Math.cos(Math.toRadians(40.0))
 
 private fun roadWidthScale(): Double = (app.vela.ui.AppTune.local("roadWidthScale")
     ?: app.vela.core.config.CalibrationStore.latest.tune("roadWidthScale", 1.0)).coerceIn(0.0, 3.0)
@@ -9017,7 +9402,7 @@ private fun realWidthCurve(base: FloatArray, realM: Double, capDp: Double, minus
 /** [realWidthCurve]'s width at zoom [z], in dp. */
 private fun realWidthDp(base: FloatArray, realM: Double, capDp: Double, z: Double): Double {
     val m = realM * roadWidthScale()
-    return maxOf(expInterp(base, z, 1.5), if (m > 0) minOf(capDp, m / (M_PER_DP_Z0 / Math.pow(2.0, z))) else 0.0)
+    return maxOf(RoadWidths.expInterp(base, z, 1.5), if (m > 0) minOf(capDp, RoadWidths.dp(m, z)) else 0.0)
 }
 
 /** Street-name spacing by zoom (2026-10-03, issue #655): [base] px up to z16, widening to
@@ -9067,43 +9452,147 @@ private fun ambientLabelField(sooner: Int): Expression {
     )
 }
 
+/**
+ * Buildings in a drive's far tiles. The footprints draw from zoom 16 (`building` and the
+ * `vela-ovl-*` overlay layers), and a layer's minzoom is also checked against each TILE's zoom:
+ * on a tilted drive the far part of the view loads at lower detail (tile LOD), so every tile
+ * there lost its houses, and they came and went a tile at a time ahead of the car (user drive
+ * 2026-12-02). While [navBuildingFloor] is set the layers take tiles from
+ * [NAV_BUILDING_TILE_FLOOR] up and stay hidden below camera zoom 16 by their opacity instead,
+ * so what the camera shows is unchanged. The basemap's building data is all from zoom 14 tiles
+ * either way (overzoomed past 14), so the lower tiles carry the same houses.
+ */
+@Volatile internal var navBuildingFloor = false
+private const val NAV_BUILDING_TILE_FLOOR = 14f
+private const val BUILDING_MIN_ZOOM = 16f
+
+internal fun applyBuildingFloor(style: StyleLayers) {
+    val ids = sequenceOf("building") + style.layers.asSequence().map { it.id }.filter { it.startsWith("vela-ovl-") }
+    for (id in ids) {
+        val l = style.getLayer(id) as? FillLayer ?: continue
+        runCatching {
+            if (navBuildingFloor) {
+                l.minZoom = NAV_BUILDING_TILE_FLOOR
+                l.setProperties(PropertyFactory.fillOpacity(
+                    Expression.step(Expression.zoom(), Expression.literal(0f), Expression.stop(BUILDING_MIN_ZOOM, 1f)),
+                ))
+            } else {
+                l.minZoom = BUILDING_MIN_ZOOM
+                l.setProperties(PropertyFactory.fillOpacity(1f))
+            }
+        }
+    }
+}
+
+/**
+ * One-way pieces of the road classes that draw them narrower ([RoadWidths.ONEWAY_WIDTH_M]) go on a
+ * twin layer, `<id>` + [ONEWAY_TWIN], so each layer's width depends on the zoom alone. A width
+ * that reads both the zoom and the feature's `oneway` is worked out per tile at that tile's own
+ * zoom, and a tile drawn at another zoom than the camera's (a far tile at lower detail on a tilted
+ * view, a parent tile standing in while its children load) drew its roads up to half as wide,
+ * with a step at the tile's edge (user drive 2026-12-02). Dial `onewayTwins` 0 for the old single
+ * layer. Where a layer cannot be added (the car's snapshotter) the old expression stays.
+ */
+private const val ONEWAY_TWIN = "-1w"
+
+private fun onewayTwinsOn() = (app.vela.ui.AppTune.local("onewayTwins") ?: 1.0) > 0.0
+
+private fun onewayTwin(style: StyleLayers, id: String, oneway: Expression, twoWay: Expression, oneWay: Expression, both: Expression) {
+    val layer = style.getLayer(id) as? LineLayer ?: return
+    var twin = style.getLayer(id + ONEWAY_TWIN) as? LineLayer
+    if (twin == null) {
+        val base = layer.filter
+        val made = LineLayer(id + ONEWAY_TWIN, layer.sourceId).withSourceLayer(layer.sourceLayer)
+        made.setFilter(if (base != null) Expression.all(base, oneway) else oneway)
+        made.minZoom = layer.minZoom
+        made.maxZoom = layer.maxZoom
+        if (!style.addLayerAbove(made, id)) {
+            layer.setProperties(PropertyFactory.lineWidth(both))
+            return
+        }
+        layer.setFilter(if (base != null) Expression.all(base, Expression.not(oneway)) else Expression.not(oneway))
+        twin = made
+    }
+    layer.setProperties(PropertyFactory.lineWidth(twoWay))
+    twin.setProperties(PropertyFactory.lineWidth(oneWay))
+}
+
+/** Each twin takes its layer's look (the palettes and road edges paint the layer by its id). */
+private fun syncOnewayTwins(style: StyleLayers) {
+    for (twin in style.layers) {
+        if (twin !is LineLayer || !twin.id.endsWith(ONEWAY_TWIN)) continue
+        val from = style.getLayer(twin.id.removeSuffix(ONEWAY_TWIN)) as? LineLayer ?: continue
+        runCatching {
+            val props = ArrayList<org.maplibre.android.style.layers.PropertyValue<*>>()
+            fun <T> copy(p: org.maplibre.android.style.layers.PropertyValue<T>, e: (Expression) -> org.maplibre.android.style.layers.PropertyValue<*>, v: (T) -> org.maplibre.android.style.layers.PropertyValue<*>) {
+                val ex = if (p.isExpression) p.expression else null
+                val value = if (p.isValue) p.value else null
+                when {
+                    ex != null -> props += e(ex)
+                    value != null -> props += v(value)
+                }
+            }
+            copy(from.lineColor, { PropertyFactory.lineColor(it) }, { PropertyFactory.lineColor(it) })
+            copy(from.lineOpacity, { PropertyFactory.lineOpacity(it) }, { PropertyFactory.lineOpacity(it) })
+            copy(from.lineBlur, { PropertyFactory.lineBlur(it) }, { PropertyFactory.lineBlur(it) })
+            copy(from.lineGapWidth, { PropertyFactory.lineGapWidth(it) }, { PropertyFactory.lineGapWidth(it) })
+            copy(from.lineOffset, { PropertyFactory.lineOffset(it) }, { PropertyFactory.lineOffset(it) })
+            copy(from.lineDasharray, { PropertyFactory.lineDasharray(it) }, { PropertyFactory.lineDasharray(it) })
+            copy(from.lineCap, { PropertyFactory.lineCap(it) }, { PropertyFactory.lineCap(it) })
+            copy(from.lineJoin, { PropertyFactory.lineJoin(it) }, { PropertyFactory.lineJoin(it) })
+            from.visibility.value?.let { props += PropertyFactory.visibility(it) }
+            twin.setProperties(*props.toTypedArray())
+            twin.minZoom = from.minZoom
+            twin.maxZoom = from.maxZoom
+        }
+    }
+}
+
+/**
+ * Road line widths from [RoadWidths], on every palette. Roads, bridges and tunnels of a class share
+ * one curve, so a bridge never pinches the road it carries. `roadWidthScale` (calibration dial or
+ * `debug.vela.tune`) scales the real widths; 0 leaves the base curves.
+ *
+ * Minor street names place from z13.5 (Liberty's floor is 15): a symbol layer draws nothing below
+ * its own minzoom however wide the line is. Paths keep their higher floor. Our zoom number reads
+ * about one lower than Google's for the same extent (512 px tiles).
+ */
 private fun widenStreets(style: StyleLayers) {
     val scale = roadWidthScale()
     val edges = roadEdgesOn() && !app.vela.ui.MapColors.classic()
-    fun edgeFloor(z: Double): Double = if (!edges) 0.0 else ((z - 13.5) / 2.5).coerceIn(0.0, 1.0) * ROAD_EDGE_DP * 2
     val oneway = Expression.neq(Expression.coalesce(Expression.get("oneway"), Expression.literal(0)), Expression.literal(0))
     runCatching {
-        for ((cls, curves) in ROAD_BASE) {
-            val (fillBase, casingBase) = curves
-            val twoWayM = ROAD_WIDTH_M.getValue(cls) * scale
-            val oneWayM = (ROAD_ONEWAY_WIDTH_M[cls] ?: ROAD_WIDTH_M.getValue(cls)) * scale
-            val cap = ROAD_WIDTH_CAP_DP.getValue(cls)
+        for (cls in RoadWidths.BASE.keys) {
+            val twoWayM = RoadWidths.WIDTH_M.getValue(cls) * scale
+            val oneWayM = (RoadWidths.ONEWAY_WIDTH_M[cls] ?: RoadWidths.WIDTH_M.getValue(cls)) * scale
             val zs = (10..40).map { it / 2.0 } // z5 .. z20 every half level
-            fun fillAt(z: Double, realM: Double): Double {
-                val lib = expInterp(fillBase, z)
-                if (lib <= 0.0 || realM <= 0.0) return lib
-                return maxOf(lib, minOf(cap, realM / (M_PER_DP_Z0 / Math.pow(2.0, z))))
-            }
-            fun casingAt(z: Double, realM: Double): Double {
-                // Both edges together, never under the edge floor once the road edges are drawn.
-                val border = maxOf((expInterp(casingBase, z) - expInterp(fillBase, z)).coerceAtLeast(0.0), edgeFloor(z))
-                return if (expInterp(fillBase, z) <= 0.0) expInterp(casingBase, z) else fillAt(z, realM) + border
-            }
+            fun fillAt(z: Double, realM: Double) = RoadWidths.fill(cls, z, realM)
+            fun casingAt(z: Double, realM: Double) = RoadWidths.casing(cls, z, realM, edges)
             // A one-way piece of a major class is usually one carriageway of a divided road, which
             // OSM draws as two ways: each at the whole road's width made a blob twice the road with
             // the route along one side of it (2026-10-03).
             fun byOneway(two: Double, one: Double): Expression =
                 if (Math.abs(two - one) < 0.05) Expression.literal(two.toFloat())
                 else Expression.switchCase(oneway, Expression.literal(one.toFloat()), Expression.literal(two.toFloat()))
+            fun byZoom(f: (Double) -> Double): Expression =
+                Expression.interpolate(Expression.linear(), Expression.zoom(), *zs.map { z -> Expression.stop(z.toFloat(), f(z).toFloat()) }.toTypedArray())
+            val split = zs.any { z ->
+                Math.abs(fillAt(z, twoWayM) - fillAt(z, oneWayM)) >= 0.05 || Math.abs(casingAt(z, twoWayM) - casingAt(z, oneWayM)) >= 0.05
+            }
             val fillStops = zs.map { z -> Expression.stop(z.toFloat(), byOneway(fillAt(z, twoWayM), fillAt(z, oneWayM))) }.toTypedArray()
             val casingStops = zs.map { z -> Expression.stop(z.toFloat(), byOneway(casingAt(z, twoWayM), casingAt(z, oneWayM))) }.toTypedArray()
             val fillW = Expression.interpolate(Expression.linear(), Expression.zoom(), *fillStops)
             val casingW = Expression.interpolate(Expression.linear(), Expression.zoom(), *casingStops)
             val names = if (cls == "minor") listOf("road_minor", "bridge_street", "tunnel_minor", "tunnel_street")
                 else listOf("road_$cls", "bridge_$cls", "tunnel_$cls")
-        for (n in names) {
-                (style.getLayer(n) as? LineLayer)?.setProperties(PropertyFactory.lineWidth(fillW))
-                (style.getLayer(n + "_casing") as? LineLayer)?.setProperties(PropertyFactory.lineWidth(casingW))
+            for (n in names) {
+                if (split && onewayTwinsOn()) {
+                    onewayTwin(style, n, oneway, byZoom { fillAt(it, twoWayM) }, byZoom { fillAt(it, oneWayM) }, fillW)
+                    onewayTwin(style, n + "_casing", oneway, byZoom { casingAt(it, twoWayM) }, byZoom { casingAt(it, oneWayM) }, casingW)
+                } else {
+                    (style.getLayer(n) as? LineLayer)?.setProperties(PropertyFactory.lineWidth(fillW))
+                    (style.getLayer(n + "_casing") as? LineLayer)?.setProperties(PropertyFactory.lineWidth(casingW))
+                }
             }
         }
         // The names themselves. 15 is a full step past where the streets are legible.
@@ -9128,8 +9617,6 @@ private val EDGE_STREET = listOf("road_trunk_primary_casing", "bridge_trunk_prim
 private val EDGE_SERVICE = listOf("road_service_track_casing", "bridge_service_track_casing")
 
 private fun roadEdgesOn() = (app.vela.ui.AppTune.local("roadEdge") ?: app.vela.core.config.CalibrationStore.latest.tune("roadEdge", 1.0)) > 0.0
-/** Each edge's width from street zoom in, dp (Google's: 2 to 3 px on a 2.75x screen). */
-private const val ROAD_EDGE_DP = 1.0
 
 private fun applyRoadEdges(style: StyleLayers, dark: Boolean) {
     if (!roadEdgesOn()) return
@@ -9164,10 +9651,12 @@ private fun applyVelaLayerColors(style: StyleLayers, dark: Boolean, amoled: Bool
     // its pastel tint in dark, the same grammar every POI label follows. The creation-time
     // colors in ensureLayers were hardcoded for dark (no theme there) and read as gray with
     // a navy halo on the light map (issue #71 follow-up, 2026-07-14).
-    (style.getLayer(TRANSIT_STOPS_LAYER) as? SymbolLayer)?.setProperties(
-        PropertyFactory.textColor(PoiIcons.labelColorFor("transit", dark || amoled)),
-        PropertyFactory.textHaloColor(if (amoled) "#000000" else if (dark) "#11161C" else "#FFFFFF"),
-    )
+    listOf(TRANSIT_STOPS_LAYER, OSM_STATIONS_LAYER).forEach { id ->
+        (style.getLayer(id) as? SymbolLayer)?.setProperties(
+            PropertyFactory.textColor(PoiIcons.labelColorFor("transit", dark || amoled)),
+            PropertyFactory.textHaloColor(if (amoled) "#000000" else if (dark) "#11161C" else "#FFFFFF"),
+        )
+    }
     // Search-result labels stay NEUTRAL ink - Google doesn't category-tint result labels the
     // way it tints ambient POI labels (the red pin is the result signal, not the text color).
     (style.getLayer(MARKERS_LAYER) as? SymbolLayer)?.setProperties(
@@ -9270,6 +9759,8 @@ internal fun applyMapTheme(style: StyleLayers, dark: Boolean, amoled: Boolean = 
         PropertyFactory.visibility(Property.VISIBLE),
         PropertyFactory.lineColor(borderInk),
     )
+    syncOnewayTwins(style)
+    applyBuildingFloor(style)
 }
 
 /** Known-fragile GPU stacks start in compatibility (TextureView) rendering from the FIRST
@@ -10007,6 +10498,11 @@ private class NavPuck {
     // deceleration from the fix before it, applied between fixes so the arrow slows with the car.
     var lastFixV = Double.NaN
     var lastFixVAtMs = 0L
+    // The last accepted fix's course and speed, and when it was taken (elapsed realtime).
+    var fixCourse = Double.NaN
+    var fixCourseV = 0.0
+    var fixCourseAtMs = 0L
+    var gyroCourseOn = true
     var gpsBrake = 0.0
     var speedAtAccept = 0.0       // kalman speed when the last fix was ACCEPTED — sizes the snap
                                   // look-ahead through an outage (the live model decays to ~0
@@ -10113,6 +10609,10 @@ private const val GYRO_ENV_AHEAD_S = 1.5
 private const val GYRO_ENV_AHEAD_MIN_M = 20.0
 private const val GYRO_ENV_STEP_M = 4.0
 private const val CAM_GYRO_LEAD_S = 0.35
+/** A fix's course steers the gyroscope arrow out of a turn (GyroHeading's courseDeg) while it is
+ *  this fresh and was taken at this speed or more: slower, a course is noise. */
+private const val GYRO_COURSE_FRESH_MS = 1_200L
+private const val GYRO_COURSE_MIN_MPS = 3.0
 private const val CAM_GYRO_LEAD_MAX_DEG = 25.0
 /** GPS braking ([NavPuck.gpsBrake]): two fixes this far apart (s) give a deceleration; one of at
  *  least BRAKE_MIN_MPS2 slows the model between fixes, at most BRAKE_MAX_MPS2, and only under
@@ -10357,6 +10857,12 @@ private fun routeGradient(
     // alone, the 400 m under the car drew in the trip's overall traffic color (amber on a trip
     // running a little slow) wherever no span touched it, beside a blue line ahead.
     routeHasSpans: Boolean = spans.isNotEmpty(),
+    // Half the width, as a fraction of the piece, of a ramp at the cut instead of a hard edge
+    // (0: hard). MapLibre bakes a line gradient into 256 texels, so a hard cut can only sit on a
+    // texel's edge and moved in texel-long jumps (1.6 m on the 400 m cut piece), which read as a
+    // staccato edge behind the arrow (user drive 2026-12-02). A ramp a texel wide changes the
+    // texel it covers a little every frame, so the edge glides and still looks hard.
+    soft: Float = 0f,
 ): Expression {
     val freeflow = if (!routeHasSpans) routeInt else ROUTE_FREEFLOW
     // Color AT fraction f (half-open: a stop at b colors [b, next)). Driven part is gray
@@ -10365,6 +10871,27 @@ private fun routeGradient(
         if (p > 0f && f < p) return driven
         for ((s, e, lvl) in spans) if (f >= s && f < e) return trafficLevelColor(lvl)
         return freeflow
+    }
+    if (soft > 0f && p > 0f && p < 1f) {
+        val lo = (p - soft).coerceAtLeast(0f)
+        val hi = (p + soft).coerceAtMost(1f)
+        val ahead = colorAt(hi)
+        // A clear trail fades from the ahead color made clear, not from black.
+        val from = if (android.graphics.Color.alpha(driven) == 0) ahead and 0x00FFFFFF else driven
+        val pts = ArrayList<Pair<Float, Int>>()
+        pts += 0f to from
+        if (lo > 0f) pts += lo to from
+        pts += hi to ahead
+        // Traffic edges past the ramp stay hard: the two colors a hair apart.
+        val eps = 1e-5f
+        for (e in spans.flatMap { listOf(it.first, it.second) }.filter { it > hi + 2 * eps && it < 1f }.distinct().sorted()) {
+            val a = colorAt(e - eps); val b = colorAt(e)
+            if (a != b) { pts += (e - eps) to a; pts += e to b }
+        }
+        val stops = ArrayList<Expression.Stop>()
+        var last = -1f
+        for ((f, c) in pts) if (f > last) { stops += Expression.stop(f, Expression.color(c)); last = f }
+        return Expression.interpolate(Expression.linear(), Expression.lineProgress(), *stops.toTypedArray())
     }
     // EXACT breakpoints, not 256-sample slop: the driven/ahead cut at p precisely (so the
     // gray/color boundary sits DEAD under the arrow — the old sampling put it up to
@@ -10695,8 +11222,8 @@ private fun applyData(
                 // sort key places first = wins the slot). Rated food places get the rating
                 // bubble, everything else the red category pin; bitmaps are generated on demand
                 // per style (they're theme-dependent), see PoiIcons.ensureResultIcon.
-                val iconKey = PoiIcons.resultIconKey(m.name, m.category, m.rating, m.fuelPrice)
-                PoiIcons.ensureResultIcon(context, style, iconKey, dark, PoiIcons.resultBubbleLabel(m.name, m.category, m.rating, m.fuelPrice))
+                val iconKey = PoiIcons.resultIconKey(m.name, m.category, m.rating, m.fuelPrice, m.placeType)
+                PoiIcons.ensureResultIcon(context, style, iconKey, dark, PoiIcons.resultBubbleLabel(m.name, m.category, m.rating, m.fuelPrice, m.placeType))
                 Feature.fromGeometry(Point.fromLngLat(m.location.lng, m.location.lat)).apply {
                     addStringProperty("name", m.name)
                     addStringProperty("icon", iconKey)
@@ -10723,7 +11250,7 @@ private fun applyData(
             val ambientFc = FeatureCollection.fromFeatures(
                 ambientPois.mapIndexedNotNull { i, m ->
                     Feature.fromGeometry(Point.fromLngLat(m.location.lng, m.location.lat)).apply {
-                        val group = PoiIcons.groupFor(m.name, m.category)
+                        val group = PoiIcons.groupFor(m.name, m.category, m.placeType)
                         addStringProperty("name", m.name)
                         addStringProperty("icon", "vela-poi-$group")
                         m.houseNumber?.let { addStringProperty("hn", it) } // the fuel-lot rule's tie-break
@@ -10823,6 +11350,7 @@ private fun applyData(
         val v = if (previewing) Property.NONE else Property.VISIBLE
         style.getLayer("poi_transit")?.setProperties(PropertyFactory.visibility(v))
         style.getLayer(TRANSIT_STOPS_LAYER)?.setProperties(PropertyFactory.visibility(v))
+        style.getLayer(OSM_STATIONS_LAYER)?.setProperties(PropertyFactory.visibility(v))
         lastPreviewTransitHidden = previewing
     }
     val fuelOnly = navMode && navDriveMode // walking/biking keeps the normal POI mix (Google does)
@@ -10967,6 +11495,18 @@ private fun applyData(
             }
         }
         lastTransitBusHidden = hideOsmBus
+    }
+    // The basemap's stations step aside where the stop layer has stations of its own, and follow
+    // the stop settings (Settings > Map) the way the stop layer does.
+    val stationsKey = listOf(
+        transitStops.any { stopKind(it.modes) != "bus" },
+        app.vela.ui.MapPoiPrefs.showTransit.value,
+        app.vela.ui.TransitLayer.stopMetro.value,
+        app.vela.ui.TransitLayer.stopTrain.value,
+    )
+    if (stationsKey != lastOsmStationsKey) {
+        runCatching { (style.getLayer(OSM_STATIONS_LAYER) as? SymbolLayer)?.setFilter(osmStationsFilter(stationsKey[0])) }
+        lastOsmStationsKey = stationsKey
     }
 
     // The location source: in browse mode applyData owns it (set it from the fix here);
@@ -11517,6 +12057,54 @@ internal fun speedCamBitmap(): Bitmap {
  *  language as the ALPR badge but round + transit-blue so it reads as a stop, not a POI. */
 /** The badge a stop wears: "train" when a train calls there, else "metro" when a subway, tram or
  *  light rail does, else "bus". */
+/** The stop badges' size by zoom; [sc] scales it for the car screen. A station is drawn larger
+ *  than a bus stop, about the size of a place icon (issue #999: at a quarter larger it was still
+ *  too small to find), and the same size as the basemap's stations below it. */
+private fun transitStopSize(sc: Float): Expression {
+    fun bySize(bus: Float, station: Float) = Expression.match(
+        Expression.get("kind"), Expression.literal(bus * sc),
+        Expression.stop("train", station * sc), Expression.stop("metro", station * sc),
+    )
+    return Expression.interpolate(
+        Expression.linear(), Expression.zoom(),
+        Expression.stop(15f, bySize(0.78f, 1.3f)),
+        Expression.stop(17f, bySize(1.1f, 1.6f)),
+        Expression.stop(19f, bySize(1.4f, 1.8f)),
+    )
+}
+
+/** The basemap stations' size by zoom, meeting the stop layer's stations at z15. */
+private fun osmStationSize(sc: Float): Expression = Expression.interpolate(
+    Expression.linear(), Expression.zoom(),
+    Expression.stop(13f, 1.1f * sc),
+    Expression.stop(15f, 1.3f * sc),
+    Expression.stop(17f, 1.6f * sc),
+)
+
+/** Which basemap stations are drawn: rail and subway stations (not their entrances or tram stops,
+ *  which are as dense as bus stops), by the stop settings; none where [covered] by the stop layer. */
+private fun osmStationsFilter(covered: Boolean): Expression {
+    val subs = (if (app.vela.ui.TransitLayer.stopMetro.value) listOf("subway", "light_rail", "monorail") else emptyList()) +
+        (if (app.vela.ui.TransitLayer.stopTrain.value) listOf("station", "halt") else emptyList())
+    if (covered || !app.vela.ui.MapPoiPrefs.showTransit.value || subs.isEmpty()) return Expression.literal(false)
+    return Expression.all(
+        Expression.eq(Expression.get("class"), Expression.literal("railway")),
+        Expression.any(*subs.map { Expression.eq(Expression.get("subclass"), Expression.literal(it)) }.toTypedArray()),
+    )
+}
+
+/** A basemap station's name from z14, in the label language; the bare badge at z13. A name already
+ *  in the reader's script is kept as it is: OSM's English name for a station is often the
+ *  encyclopedia title ("Baker Street tube station") where the sign says "Baker Street". */
+private fun osmStationTextField(): Expression {
+    val label = placeLabelTextField(line = false)
+    val name = if (!uiWantsLatinLabels()) label else Expression.switchCase(
+        Expression.eq(Expression.get("name"), Expression.get("name:latin")), Expression.get("name"),
+        label,
+    )
+    return Expression.step(Expression.zoom(), Expression.literal(""), Expression.stop(14f, name))
+}
+
 internal fun stopKind(modes: List<String>): String {
     val kinds = modes.mapNotNull { app.vela.core.data.transit.Transitous.kindOf(it) }
     return when {
@@ -11616,11 +12204,11 @@ private fun routeOutlineWidth(): Expression = realWidthCurve(ROUTE_BASE_STOPS, R
     -2.0 * ROUTE_OUTLINE_DP * ((z - 9.0) / 5.0).coerceIn(0.4, 1.0)
 }
 /** Transparent before [p] (the driven part), the outline color after it. */
-private fun routeOutlineGradient(p: Float, dark: Boolean): Expression =
+private fun routeOutlineGradient(p: Float, dark: Boolean, soft: Float = 0f): Expression =
     if (p >= 1f) Expression.step(Expression.lineProgress(), Expression.color(android.graphics.Color.TRANSPARENT),
         Expression.stop(0.9999f, Expression.color(android.graphics.Color.TRANSPARENT)))
     else routeGradient(p, android.graphics.Color.parseColor(if (dark) ROUTE_OUTLINE_DARK else ROUTE_OUTLINE_LIGHT), emptyList(),
-        android.graphics.Color.TRANSPARENT)
+        android.graphics.Color.TRANSPARENT, soft = soft)
 
 /** Sets [props] on a route piece and keeps its outline in step: visibility and opacity are copied,
  *  the gradient is [outline] (the fill's own gradient is not an outline's). */

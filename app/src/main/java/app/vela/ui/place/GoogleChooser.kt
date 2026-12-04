@@ -293,6 +293,13 @@ fun GoogleStyleDirectionsPanel(
                 if (compact) Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()) else Modifier,
             ) {
                 Column(Modifier.padding(start = 20.dp, end = 16.dp, top = if (compact) 6.dp else 12.dp)) {
+                    // Bike tab: the "Bike share" chip and its trips above the summary, in sight
+                    // without opening the options (SPEC 8, Bike share in directions).
+                    if (currentMode == TravelMode.BICYCLE) {
+                        BikeShareTripsChip()
+                        BikeShareTripCards(ink, dim, dark)
+                        Spacer(Modifier.height(10.dp))
+                    }
                     if (route == null) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -318,7 +325,8 @@ fun GoogleStyleDirectionsPanel(
                         val via = route.summary?.takeIf { it.isNotBlank() }?.let { stringResource(R.string.exp_chooser_via, it) }
                         // The toll note shows on the open route too, as Google's card says it, not only
                         // in the list of other routes.
-                        val tolls = route.tolls?.let { stringResource(if (it == app.vela.core.model.TollNote.NO_TOLLS) R.string.route_no_tolls else R.string.route_may_have_tolls) }
+                        // A road in the toll file gives the price in place of the note.
+                        val tolls = routeTollText(route) ?: route.tolls?.let { stringResource(if (it == app.vela.core.model.TollNote.NO_TOLLS) R.string.route_no_tolls else R.string.route_may_have_tolls) }
                         Text(
                             when {
                                 isFastest && routes.size > 1 -> listOfNotNull(stringResource(R.string.exp_chooser_fastest), via, tolls).joinToString(" · ")
@@ -435,7 +443,7 @@ fun GoogleStyleDirectionsPanel(
                                         listOfNotNull(
                                             formatDistance(r.distanceMeters),
                                             r.summary?.takeIf { it.isNotBlank() }?.let { stringResource(R.string.exp_chooser_via, it) },
-                                            r.tolls?.let { stringResource(if (it == app.vela.core.model.TollNote.NO_TOLLS) R.string.route_no_tolls else R.string.route_may_have_tolls) },
+                                            routeTollText(r) ?: r.tolls?.let { stringResource(if (it == app.vela.core.model.TollNote.NO_TOLLS) R.string.route_no_tolls else R.string.route_may_have_tolls) },
                                             if (cams > 0) androidx.compose.ui.res.pluralStringResource(R.plurals.dir_cameras_on_route, cams, cams) else null,
                                             if (i == fewestCamIdx) stringResource(R.string.exp_chooser_fewest_cams) else null,
                                         ).joinToString(" · "),

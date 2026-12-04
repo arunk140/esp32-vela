@@ -7,6 +7,8 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 
 - An open vector map from OpenStreetMap with buildings, house numbers, borders, highway shields and
   exit numbers.
+- Roads draw near their real width up close, and residential streets are thinner than main roads
+  at every zoom.
 - "Place icons on the map" draws businesses and landmarks from Vela data (open data, the default),
   Google, or Both.
 - Vela data shows a business listed at several points once, and leaves out a business that only
@@ -18,6 +20,10 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 - Tap a place, a house number or a building to open it. Long-press to drop a pin.
 - Tilt the map for 3D buildings. "Tilt with two fingers" and "3D buildings" turn those off.
 - Pinch and turn in one gesture. A small turn goes back to north when you let go.
+- A pinch zooms at any speed. Tap, then touch again and drag to zoom with one finger: down zooms in.
+  Both keep zooming after a quick flick, and a touch stops them.
+- A flick on the map throws it on and slows like a list. A pinch thrown while moving pans and zooms as one.
+  "Smooth zoom" off goes back to the older gestures.
 - "Keep north up" stops the map turning: no two-finger rotation, and the map stays north-up while
   you drive, with or without a route, on the phone and in Android Auto.
 - A layers button opens a panel of picture tiles: the map type (the Vela, Bright, Positron, Fiord
@@ -27,6 +33,8 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
   drive the route line carries the traffic and the overlay is hidden.
 - "Highlight transit lines" draws subway, tram and train lines in their own colors. Lines for
   places you have looked at are kept on the phone, so they show at once and with no signal.
+- "Bike share" in Layers shows bike-share stations with their free bikes from street zoom. Tap
+  one for its free docks. The counts come from Transitous and refresh every minute.
 - Traffic lights, stop signs, railway crossings and speed humps show at close zoom.
 - "House numbers" sets how far out numbers show. "Fill missing buildings" draws buildings the map
   lacks.
@@ -131,6 +139,12 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
   each with its time and distance. "No-toll route option" turns it off.
 - Motorcycle mode (Settings > Navigation): a Motorcycle tab beside Drive keeps the trip off roads
   closed to motorcycles, offline where a region is downloaded. A two-wheeler link picks it.
+- A route on Ontario's Highway 407 ETR shows a toll range for a car, from the kilometers driven and the
+  road's published rates for the direction and the hour, with the camera charge when there is no
+  transponder. A route over the A-25 or A-30 bridge in Quebec shows the toll for a car at the time
+  it reaches the bridge, with the A-25's administration fee when there is no transponder. The rates
+  are a file Vela downloads and a weekly job refreshes; a rate that is not refreshed lapses instead
+  of showing an old price.
 - Walking uses the open foot router. "Bike routes prefer bike lanes and quiet streets" is on by
   default.
 - Ride a GPX track: open or share a `.gpx` file with Vela and the trip to its end follows the
@@ -148,8 +162,10 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 ## Navigation
 
 - A turn banner with arrow, distance, road name, highway shields, exit numbers and lanes. Swipe it
-  to look ahead. Street words are abbreviated on screen ("Court St", "W Covell Blvd"); the voice says
-  them in full.
+  to look ahead. The road you turn onto is the card's largest line, readable at a glance. Street
+  words are abbreviated on screen ("Court St", "W Covell Blvd"); the voice says them in full.
+- Short turn text where there is little room: Android Auto's turn card and next-step strip and the
+  phone's "Then" tab say "Exit 72B toward CA 113 N". English for now.
 - With a large display size or large text the turn card stays within a third of the screen, the
   arrow stays clear of the bottom bar, and the map zooms out to keep the road ahead in view.
 - "Zoom to the next turn" zooms the map out until the next turn sits just under the turn card,
@@ -162,7 +178,7 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
   the line is not cut off.
 - On the freeway each exit or fork is said twice: a quarter mile out and at the exit. A merge is
   said once.
-- At a freeway fork or ramp the voice names the road it heads for ("Keep slight right toward US
+- At a freeway fork or ramp the voice names the road it heads for ("Keep right toward US
   50 East"), and a fork that keeps you on your road says "Keep left to stay on I 80 West".
 - A route that starts without some of its street names, because the naming services were slow,
   gets them during the drive, usually within 20 seconds.
@@ -184,6 +200,7 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 - A faster route is offered when traffic changes. "Take faster routes automatically" accepts an
   unanswered offer.
 - The route line is colored by congestion. "Road behind you" keeps the driven part in gray.
+- The route line curves through a turn the way a car does instead of folding at the corner.
 - The route line is drawn down the middle of the map's roads, where Google's own line would sit a
   lane to one side.
 - Your speed and the posted limit. "Show speed and speed limit" hides them.
@@ -192,7 +209,8 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 - "Road ahead bar" is a strip with the traffic, lights, stop signs, crossings and cameras still
   ahead.
 - Arrows on the route through the turns ahead while you drive, the way Google draws them, on the
-  phone and the car screen; off under Navigation.
+  phone and the car screen; off under Navigation. They curve through a corner, and on the phone
+  the part you have driven over disappears under the car.
 - "Current road name" goes above the bottom bar, under the arrow, inside the bar, or off. A
   freeway shows its number, with the compass direction when the signs give one ("I 80 E").
 - "Road numbers first" puts the number on every road that has one, on the road name, the car
@@ -225,8 +243,11 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 - "Tap places while driving (experiment)" offers a tapped place as a stop, with the time it adds.
 - During a drive the only places on the map are gas stations. "Simplify the map in turns" hides more
   while turning.
-- "Traffic-light guidance" adds spoken cues like "pass the traffic light, then turn left", for
-  lights still ahead of you. English only, off by default.
+- "Lights and stop signs in directions" adds spoken landmarks near a turn: "at the light, turn
+  right", "at the stop sign, turn left" (from further out "at the next stop sign"), and "go past
+  this light, then turn left" when one light comes just before a turn with none of its own. On
+  by default, in English, and "go past this light" in a few other languages. A turn into a parking
+  lot names no stop sign.
 
 ## Transit
 
@@ -243,19 +264,24 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
   list.
 - Offline, a stop shows the last board you saw there.
 - With Google off, or where Google's answer is only a walk, trips come from the open Transitous planner.
+- A "Bike share" chip on the Bike tab adds trips on docked bike-share bikes leaving now, alone or
+  with transit, from the open Transitous planner, with the free bikes at the pickup and the free
+  docks at the return. The guide names both stations, and the bike leg expands to turn-by-turn cycling steps.
 
 ## Cameras and road alerts
 
 - "Surveillance cameras" draws mapped license plate readers and which way each faces. On by default.
-- "Avoid surveillance cameras" shows each route's camera count and prefers fewer cameras for a small
-  detour.
+- "Avoid surveillance cameras" shows the count of mapped cameras on each route and prefers the
+  fewest among routes within the detour limit.
 - "Try side streets around cameras" also tries the streets beside each camera.
 - "Plate camera heads-up" shows a card near a camera. "Say when a plate camera is ahead" speaks it.
 - "Speed cameras" draws fixed speed cameras. "Warn me out loud" announces one ahead and shows a
   card.
 - "Speeding alert" says when you have been over the posted limit for a few seconds.
-- Spoken directions have an "Alerts only" setting between on and off: the speeding, camera
-  and bridge alerts chime, nothing else is said. The speaker button during a drive opens the three.
+- "Warn before the speed limit drops" shows a card, and can say it, before the limit on your route
+  drops sharply, by a size of drop you pick, and puts the new limit on the road ahead bar.
+- Spoken directions have an "Alerts only" setting between on and off: the speeding, limit drop,
+  camera and bridge alerts chime, nothing else is said. The speaker button during a drive opens the three.
 - "Bridge openings" in the Netherlands says when a movable bridge on your route is open, or due
   to open as you reach it. From NDW's open road data. On by default.
 - Plate camera data ships with the app, so it works offline.
@@ -302,8 +328,9 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
   from the phone, such as Google's or Samsung's.
 - The voice follows the directions language. Vela offers a download when a language has no
   voice, and a voice of another language says so on its row.
-- English voices say about 3,500 place names the local way. Street names in another script are read
-  romanized.
+- English voices say about 3,500 place names the local way. A street name in another script takes
+  OpenStreetMap's English name where it has one, on screen and aloud, Japanese and Chinese
+  included. Otherwise the voice reads it romanized, except kanji and kana.
 - 21 languages, including Chinese, Japanese, Thai, and right-to-left Hebrew and Persian. Romanian and Estonian are
   partly translated; Romanian has spoken directions and a voice.
 - "Follow system language", or pick one for Vela alone.
@@ -329,6 +356,10 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
   editor. Import also reads GPX, KML and GeoJSON,
   and a list from Google Takeout's Saved folder (one CSV per list) becomes a list of the same name,
   each place looked up by its Google id.
+- Export Vela's settings to one file and import it on another phone (Settings > Settings
+  backup): every choice, the tips already seen, your interface font, and, when you
+  include them, Home and Work, saved routes, search history and the parking spot. Import
+  replaces what the file holds and restarts Vela.
 - Select several places in a list or in Saved places (long press one, or the select button), then
   remove them or move them to another list or a new one.
 - A list can have a sound. Driving past one of its places plays it and shows the place on a card.
@@ -372,8 +403,9 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 ## Look and settings
 
 - Themes are follow the system, Light, Dark, "AMOLED black" and "Day and night". "Day and night
-  while navigating" applies it to drives only.
-- "Map" sets the map light, dark or "Day and night" apart from the app, so a dark app can sit
+  while navigating" applies it to drives only. "AMOLED black for dark" makes the dark that comes
+  on by itself (the system's, "Day and night", a night drive) true black.
+- "Map" sets the map light, dark, AMOLED black or "Day and night" apart from the app, so a dark app can sit
   over a map that follows the sun. "Map look" picks the basemap style: the Vela look on
   OpenFreeMap Liberty, or OpenFreeMap's Bright, Positron, Fiord or Black (its Dark style) as
   served, on the same tiles. "Map colors" is Modern, Classic or Contrast (a night palette with
@@ -475,7 +507,8 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 - After a crash, "Export crash report" shares the saved report.
 - "Simulate driving (demo)" and "Simulate my location (demo)" run the app without real GPS, on the
   car screen too.
-- "Nav smoothness trace" and "Building overlay debug" are developer aids.
+- "Nav smoothness trace" records how the map camera moved on each drive, with no location in it,
+  and trips shared from the list carry it. "Building overlay debug" is a developer aid.
 - The drive arrow turns when the phone feels the car turn, held to the road so a wobbly mount
   cannot turn it ("Turn the arrow with the gyroscope", on by default; off follows the road
   ahead). At a sharp corner it waits until the car turns.

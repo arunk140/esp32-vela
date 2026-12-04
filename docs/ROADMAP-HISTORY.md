@@ -9,8 +9,48 @@ says so.
 
 ## Shipped
 
+### December 2026
+
+- Seen on five drives on a phone (November 28 to December 1, builds 0.5.2990 to 0.5.3019): left
+  and right turns taken as told with no false reroute (`STRAIGHT_AHEAD_SHARE`); "Then you will
+  arrive at your destination" where the side was not known; a fork just past an exit said as its
+  own step; two missed freeway exits rerouted onto the next exit in 0.8 and 1.6 s; a route
+  leaving a parking lot whose first turn was too close to make shown at once, not said, and asked
+  again past it (`followLate`); and the one faster route offered was a different route.
+
 ### November 2026
 
+- Two missed turns on a drive (November 30): "Rerouting" 2 to 3 s past each corner, a new route in
+  1.1 and 1.4 s that went on ahead, one of Google's answers that turned the car round set aside,
+  and the camera and arrow carrying on (1 to 4 degrees across the reroute, the map at 54 to 59
+  fps through it).
+- Seen or heard on four drives on a phone (November 27 to 29, with full traces): the turn card
+  laid out as Google's (#851), with short street words (#837) and the turn arrows on the route
+  (#804); lights and stop signs in directions; two turns on one line, and close pairs said so
+  the line ends before the second turn; the arrow and the camera through 16 sharp turns with no
+  stall (the gyroscope arrow, its settle onto the fix's course out of a turn, the leading
+  heading chord); turns on the line's corners (`StepFit`); highway steps and exits on routes
+  named from the tiles (`LineNamer`); saved drives from the first screens; and full traces
+  from the multi-select share.
+- Phone checks with nothing left open, seen on a Pixel 4a: the transit pane's Done (#811), an
+  expanded transit route kept across a swipe (#812), one Share on the route picker (#814), saved
+  routes named from a named start (#815), one accessibility list on a place page (#832), a
+  simulated drive from a chosen start (#835), one Save and one Share on a place page (#830), and
+  the 360 degree Street View button.
+- A drive speaks Google's lines (SPEC 4.6, Guidance). Heard on four drives on a phone:
+  town turns said a far line, then a near line at 130 to 180 m with no distance ("At the light,
+  turn right onto ..."); a far line "At the next stop sign, ..." or "At the next light, ..." in
+  place of the distance; exits a far line at 900 to 1,000 m and a near line at 210 to 300 m with
+  its lanes, nothing at the gore; "Keep slight left. Follow signs for ..."; "Continue on ... for
+  N miles" after an on-ramp; "Keep slight left toward ... Then at the next light, you'll turn
+  left", with that turn's own line naming its street; and "Then your destination will be on the
+  right" after the last turn.
+- A drive's town turns say no line at the corner, Google's two lines (SPEC 4.6, Guidance). Heard
+  on a 13 km drive with eleven turns: out of the parking lot, no line played while the car turned
+  (its course moved 22 degrees at most during any line).
+- The car's lane picture drawn with the phone card's lane arrows, only the turn's arrow lit
+  (`LaneImage`). Seen on the Desktop Head Unit at 1280 by 720 on a demo drive in Davis: at B
+  Street the dim straight arrow, the lit right arrow and the dash between them, small but clear.
 - Turn arrows on the car screen (#804), the phone's shape for the next three turns, over the
   light badges. Seen on the Desktop Head Unit at 1280 by 720 on a demo drive: the arrow bent
   round the right turn on the route line, above the corner's light.
