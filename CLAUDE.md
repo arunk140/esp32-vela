@@ -1,5 +1,8 @@
 # Vela - maintainer notes
 
+This app (android) connects with an ESP32 display - firmware here /home/arun/Projects/nav-esp32/
+/home/arun/Projects/nav-esp32/docs contains all information about the hardware.
+
 Vela Maps (`app.vela`) is a maps and navigation app for Android phones without Google Play
 services. The map is open data. The phone asks Google's public web endpoints, with no account
 and no key, for search, place details, routes and traffic. There is no Vela server. GPLv3.
