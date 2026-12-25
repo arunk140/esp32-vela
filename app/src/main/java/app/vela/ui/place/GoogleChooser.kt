@@ -79,7 +79,6 @@ import app.vela.ui.nav.StepRow
 import app.vela.ui.nav.StopDividerRow
 import app.vela.ui.theme.isAppInDarkTheme
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 /**
  * The route chooser laid out like Google Maps' own (the 2026 layout, read off the app on the 4a),
@@ -109,6 +108,7 @@ fun GoogleStyleDirectionsPanel(
     avoidHighways: Boolean = false,
     avoidFerries: Boolean = false,
     onAvoidTolls: (Boolean) -> Unit = {},
+    onAvoidTollsThisTrip: () -> Unit = {},
     onAvoidHighways: (Boolean) -> Unit = {},
     onAvoidFerries: (Boolean) -> Unit = {},
     onStartNav: () -> Unit,
@@ -137,6 +137,8 @@ fun GoogleStyleDirectionsPanel(
     val dim = SheetPalette.dim(dark)
     val collapsed = remember { mutableStateOf(true) } // Google opens at the summary, not the list
     val firstFocus = app.vela.ui.rememberDpadAutoFocus() // D-pad: the panel opens on the Drive tab
+    // Start asks first on a drive with tolls while "Warn before a route with tolls" is on (#909).
+    val startClick = tollCheckedStart(currentMode, activeRoute, avoidTolls, onAvoidTollsThisTrip, onStartNav)
     // A third, smaller state below the summary (issue #616): the time and Start on one line, so a
     // small screen can see the route. Handle tap: summary <-> minimized (list -> summary); swipe
     // down from the summary minimizes, swipe up restores; a map pan minimizes.
@@ -243,7 +245,7 @@ fun GoogleStyleDirectionsPanel(
                             },
                             modifier = Modifier.weight(1f),
                         )
-                        Button(onClick = onStartNav) {
+                        Button(onClick = startClick) {
                             Icon(Sym.Navigation, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(R.string.place_start))
@@ -308,7 +310,6 @@ fun GoogleStyleDirectionsPanel(
                     } else {
                         val eta = route.durationInTrafficSeconds ?: route.durationSeconds
                         val fastest = routes.minOfOrNull { it.durationInTrafficSeconds ?: it.durationSeconds } ?: eta
-                        val deltaMin = ((eta - fastest) / 60.0).roundToInt()
                         route.savedName?.let { SavedRouteChip(it, Modifier.padding(bottom = 6.dp)) }
                         Text(
                             buildAnnotatedString {
@@ -327,11 +328,14 @@ fun GoogleStyleDirectionsPanel(
                         // in the list of other routes.
                         // A road in the toll file gives the price in place of the note.
                         val tolls = routeTollText(route) ?: route.tolls?.let { stringResource(if (it == app.vela.core.model.TollNote.NO_TOLLS) R.string.route_no_tolls else R.string.route_may_have_tolls) }
+                        // The same words the list of routes gives this route ([routeTimeWord]).
+                        val word = if (routes.size > 1) routeTimeWord(isFastest, eta, fastest) else null
                         Text(
-                            when {
-                                isFastest && routes.size > 1 -> listOfNotNull(stringResource(R.string.exp_chooser_fastest), via, tolls).joinToString(" · ")
-                                deltaMin >= 1 -> listOfNotNull(stringResource(R.string.exp_chooser_slower, formatDuration(eta - fastest)), via, tolls).joinToString(" · ")
-                                else -> listOfNotNull(via, tolls).joinToString(" · ")
+                            when (word) {
+                                RouteTimeWord.FASTEST -> listOfNotNull(stringResource(R.string.exp_chooser_fastest), via, tolls).joinToString(" · ")
+                                RouteTimeWord.SLOWER -> listOfNotNull(stringResource(R.string.exp_chooser_slower, formatDuration(eta - fastest)), via, tolls).joinToString(" · ")
+                                RouteTimeWord.SAME -> listOfNotNull(stringResource(R.string.exp_chooser_alts_same), via, tolls).joinToString(" · ")
+                                null -> listOfNotNull(via, tolls).joinToString(" · ")
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = dim,
@@ -405,7 +409,6 @@ fun GoogleStyleDirectionsPanel(
                             ?.let { counts -> counts.indices.minByOrNull { counts[it] } }
                         routes.forEachIndexed { i, r ->
                             val eta = r.durationInTrafficSeconds ?: r.durationSeconds
-                            val delta = (eta - fastestEta).toInt()
                             val chosen = r === activeRoute
                             val cams = flockOnRoute.getOrElse(i) { 0 }
                             Row(
@@ -430,10 +433,10 @@ fun GoogleStyleDirectionsPanel(
                                         )
                                         Spacer(Modifier.width(8.dp))
                                         Text(
-                                            when {
-                                                i == fastestIdx -> stringResource(R.string.exp_chooser_fastest)
-                                                delta < 60 -> stringResource(R.string.exp_chooser_alts_same)
-                                                else -> stringResource(R.string.exp_chooser_slower, formatDuration(delta.toDouble()))
+                                            when (routeTimeWord(i == fastestIdx, eta, fastestEta)) {
+                                                RouteTimeWord.FASTEST -> stringResource(R.string.exp_chooser_fastest)
+                                                RouteTimeWord.SAME -> stringResource(R.string.exp_chooser_alts_same)
+                                                RouteTimeWord.SLOWER -> stringResource(R.string.exp_chooser_slower, formatDuration(eta - fastestEta))
                                             },
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = dim,
@@ -477,34 +480,15 @@ fun GoogleStyleDirectionsPanel(
                                 DepartTimeChooser(route, dim, isTransit = false, onTimeSelected = onTimeSelected)
                             }
                             if (currentMode == TravelMode.DRIVE) {
-                                Row(
-                                    Modifier.horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    // One "Avoid" label and four short chips: with "Avoid" on every
-                                    // chip the fourth sat off the edge of a phone, unseen.
-                                    Text(stringResource(R.string.place_avoid_label), style = MaterialTheme.typography.labelLarge, color = dim)
-                                    FilterChip(
-                                        selected = avoidTolls, onClick = { onAvoidTolls(!avoidTolls) },
-                                        label = { Text(stringResource(R.string.place_avoid_short_tolls)) },
-                                        shape = CircleShape,
-                                        modifier = Modifier.dpadHighlight(CircleShape),
-                                    )
-                                    FilterChip(
-                                        selected = avoidHighways, onClick = { onAvoidHighways(!avoidHighways) },
-                                        label = { Text(stringResource(R.string.place_avoid_short_highways)) },
-                                        shape = CircleShape,
-                                        modifier = Modifier.dpadHighlight(CircleShape),
-                                    )
-                                    FilterChip(
-                                        selected = avoidFerries, onClick = { onAvoidFerries(!avoidFerries) },
-                                        label = { Text(stringResource(R.string.place_avoid_short_ferries)) },
-                                        shape = CircleShape,
-                                        modifier = Modifier.dpadHighlight(CircleShape),
-                                    )
-                                    AvoidCamerasChip()
-                                }
+                                val camerasOn = app.vela.ui.FlockRouteAlert.on.value
+                                val ctx = androidx.compose.ui.platform.LocalContext.current
+                                AvoidChipsRow(
+                                    avoidTolls, avoidHighways, avoidFerries, camerasOn,
+                                    onAvoidTolls, onAvoidHighways, onAvoidFerries,
+                                    onCameras = { toggleAvoidCameras(ctx, it) },
+                                    labelColor = dim,
+                                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                                )
                                 MotorcycleNote(routes, ink, Modifier.padding(start = 20.dp, end = 16.dp, top = 8.dp))
                                 if ((avoidTolls || avoidHighways || avoidFerries) && routes.isNotEmpty() && routes.all { it.avoidNotHonored }) {
                                     Row(Modifier.padding(start = 20.dp, end = 16.dp, top = 8.dp), verticalAlignment = Alignment.Top) {
@@ -541,11 +525,16 @@ fun GoogleStyleDirectionsPanel(
                                     color = ink,
                                     modifier = Modifier.padding(start = 20.dp, top = 18.dp, bottom = 4.dp),
                                 )
+                                // A street in a script the app's language cannot read shows the
+                                // Latin name the route brought for it (Route.roadNamesLatin, SPEC 9.2).
+                                val uiLang = app.vela.ui.AppLocale.effective().language
+                                val latin = route.roadNamesLatin
                                 Column(Modifier.padding(start = 20.dp, end = 8.dp)) {
                                     route.maneuvers.forEachIndexed { i, m ->
                                         legStarts.firstOrNull { it.first == i }?.let { (_, name) -> StopDividerRow(name) }
                                         StepRow(
-                                            m = m, active = false, highlighted = false, romanize = { it },
+                                            m = m, active = false, highlighted = false,
+                                            romanize = { s -> if (s.isEmpty() || latin.isEmpty()) s else app.vela.core.voice.SpokenScript.forDisplay(s, uiLang, latin) },
                                             destName = destName, destAddress = destAddress,
                                             // The list drops to the summary, or it covers the map
                                             // the step is shown on. Keys go back to the Drive tab.
@@ -568,7 +557,7 @@ fun GoogleStyleDirectionsPanel(
                     Modifier.horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = if (compact) 6.dp else 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Button(onClick = onStartNav) {
+                    Button(onClick = startClick) {
                         Icon(Sym.Navigation, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.place_start))
@@ -584,6 +573,18 @@ fun GoogleStyleDirectionsPanel(
             }
         }
     }
+}
+
+/** What a route's time says beside the fastest route's, in the summary and in the list of routes
+ *  alike, so the two never disagree: under [SAME_TIME_S] slower is about the same time. */
+internal enum class RouteTimeWord { FASTEST, SAME, SLOWER }
+
+internal const val SAME_TIME_S = 60.0
+
+internal fun routeTimeWord(isFastest: Boolean, etaS: Double, fastestS: Double): RouteTimeWord = when {
+    isFastest -> RouteTimeWord.FASTEST
+    etaS - fastestS < SAME_TIME_S -> RouteTimeWord.SAME
+    else -> RouteTimeWord.SLOWER
 }
 
 @Composable
@@ -752,14 +753,55 @@ internal fun MotorcycleNote(routes: List<app.vela.core.model.Route>, ink: androi
 internal fun AvoidCamerasChip() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val on = app.vela.ui.FlockRouteAlert.on.value
+    AvoidChip(R.string.place_avoid_short_cameras, on) { toggleAvoidCameras(context, it) }
+}
+
+/** The pickers' "Avoid cameras": flips the saved switch and asks for the routes again. */
+internal fun toggleAvoidCameras(context: android.content.Context, on: Boolean) {
+    app.vela.ui.FlockRouteAlert.set(context, on)
+    app.vela.ui.RouteActions.camerasChanged?.invoke()
+}
+
+/** One avoid chip: a stadium pill with a focus ring; a tap asks for the other state. */
+@Composable
+private fun AvoidChip(label: Int, selected: Boolean, onChange: (Boolean) -> Unit) {
     FilterChip(
-        selected = on,
-        onClick = {
-            app.vela.ui.FlockRouteAlert.set(context, !on)
-            app.vela.ui.RouteActions.camerasChanged?.invoke()
-        },
-        label = { Text(stringResource(R.string.place_avoid_short_cameras)) },
+        selected = selected,
+        onClick = { onChange(!selected) },
+        label = { Text(stringResource(label)) },
         shape = CircleShape,
         modifier = Modifier.dpadHighlight(CircleShape),
     )
+}
+
+/**
+ * The route picker's avoid row: one "Avoid" label and four short chips, tolls, highways, ferries
+ * and cameras (with "Avoid" on every chip the fourth sat off the edge of a phone, unseen). It
+ * scrolls sideways when the four do not fit. The step list's Drive options draw the same row
+ * (issue #1121); each caller decides what a change does.
+ */
+@Composable
+internal fun AvoidChipsRow(
+    tolls: Boolean,
+    highways: Boolean,
+    ferries: Boolean,
+    cameras: Boolean,
+    onTolls: (Boolean) -> Unit,
+    onHighways: (Boolean) -> Unit,
+    onFerries: (Boolean) -> Unit,
+    onCameras: (Boolean) -> Unit,
+    labelColor: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()).then(modifier),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.place_avoid_label), style = MaterialTheme.typography.labelLarge, color = labelColor)
+        AvoidChip(R.string.place_avoid_short_tolls, tolls, onTolls)
+        AvoidChip(R.string.place_avoid_short_highways, highways, onHighways)
+        AvoidChip(R.string.place_avoid_short_ferries, ferries, onFerries)
+        AvoidChip(R.string.place_avoid_short_cameras, cameras, onCameras)
+    }
 }

@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import app.vela.data.ContactAddresses
+import app.vela.car.appString
 
 /** Destination search on the car. While typing, the provider's AUTOCOMPLETE ([app.vela.core.data.MapDataSource.suggest],
  *  one small request) answers, biased to the last known location; the full
@@ -44,9 +45,13 @@ class SearchCarScreen(
     // address and previews a route under the person's name.
     private var contacts: List<ContactAddresses.Entry> = emptyList()
     private var searching = false
+    // Google refused the search or it failed: [results] are open map data ([CarOpenSearch]).
+    private var openData = false
     private var searchJob: Job? = null
     /** What is in the box now; blank shows the destinations. */
     private var typed = ""
+    /** "Take me home" with no Home saved: the line the list shows instead of rows. */
+    private var unset: String? = null
 
 
     init {
@@ -79,29 +84,33 @@ class SearchCarScreen(
                 landing.take(LANDING_ROWS - 1).forEach { d ->
                     list.addItem(
                         MainCarScreen.destinationRow(carContext, d, browsable = false) {
-                            screenManager.push(RoutePreviewCarScreen(carContext, deps, d.name, d.location))
+                            screenManager.push(RoutePreviewCarScreen(carContext, deps, d.name, d.location, address = d.address))
                         },
                     )
                 }
                 list.addItem(
                     Row.Builder()
-                        .setTitle(carContext.getString(app.vela.R.string.car_more_nearby))
+                        .setTitle(carContext.appString(app.vela.R.string.car_more_nearby))
                         .setOnClickListener { screenManager.push(NearbyCarScreen(carContext, deps)) }
                         .build(),
                 )
             } else if (results.isEmpty() && contacts.isEmpty() && queries.isEmpty()) {
-                list.setNoItemsMessage(carContext.getString(app.vela.R.string.car_search_hint))
+                list.setNoItemsMessage(unset ?: carContext.appString(if (openData) app.vela.R.string.car_search_down else app.vela.R.string.car_search_hint))
             } else {
+                // The rows are open map data: a note first, one of the six rows.
+                val note = openData && results.isNotEmpty()
+                if (note) list.addItem(Row.Builder().setTitle(carContext.appString(app.vela.R.string.car_open_data)).build())
                 contacts.forEach { e ->
                     list.addItem(
                         Row.Builder()
                             .setTitle(e.name)
-                            .addText(listOfNotNull(carContext.getString(app.vela.R.string.suggestion_contact_badge), e.type, e.address).joinToString(" · "))
+                            .addText(listOfNotNull(carContext.appString(app.vela.R.string.suggestion_contact_badge), e.type, e.address).joinToString(" · "))
                             .setOnClickListener { openContact(e) }
                             .build(),
                     )
                 }
-                results.take(6 - contacts.size).forEach { p ->
+                val room = 6 - contacts.size - (if (note) 1 else 0)
+                results.take(room).forEach { p ->
                     list.addItem(
                         Row.Builder()
                             .setTitle(p.name)
@@ -112,16 +121,16 @@ class SearchCarScreen(
                             // NOT browsable — SearchTemplate rows are plain clickable results (browsable
                             // implies a drill-in sublist and isn't valid here). onClick pushes preview.
                             .setOnClickListener {
-                                screenManager.push(RoutePreviewCarScreen(carContext, deps, p.name, p.location))
+                                screenManager.push(RoutePreviewCarScreen(carContext, deps, p.name, p.location, p))
                             }
                             .build(),
                     )
                 }
-                queries.take((6 - contacts.size - results.size).coerceAtLeast(0)).forEach { q ->
+                queries.take((room - results.size).coerceAtLeast(0)).forEach { q ->
                     list.addItem(
                         Row.Builder()
                             .setTitle(q)
-                            .addText(carContext.getString(app.vela.R.string.car_search))
+                            .addText(carContext.appString(app.vela.R.string.car_search))
                             .setOnClickListener { runSearch(q, submit = true) }
                             .build(),
                     )
@@ -132,12 +141,34 @@ class SearchCarScreen(
         return builder.build()
     }
 
-    private fun runSearch(text: String, submit: Boolean) {
+    private fun runSearch(raw: String, submit: Boolean) {
         searchJob?.cancel()
-        typed = text
-        if (text.isBlank()) {
-            results = emptyList(); queries = emptyList(); contacts = emptyList(); searching = false; invalidate(); return
+        typed = raw
+        if (raw.isBlank()) {
+            results = emptyList(); queries = emptyList(); contacts = emptyList(); unset = null; openData = false; searching = false; invalidate(); return
         }
+        unset = null
+        // Said into the host's mic, "drive to X" or "take me home" is a command, read as the
+        // phone's search reads it (SPEC 9.5): the place is searched without the verb, and a
+        // submitted Home, Work or "navigate to" opens the route preview.
+        val intent = if (app.vela.core.config.CalibrationStore.latest.tune("carQueryIntents", 1.0) >= 0.5)
+            app.vela.core.search.QueryIntents.parse(raw, app.vela.ui.AppLocale.effective().language) else null
+        if (intent is app.vela.core.search.QueryIntent.Home || intent is app.vela.core.search.QueryIntent.Work) {
+            val kind = if (intent is app.vela.core.search.QueryIntent.Home) app.vela.core.model.ShortcutKind.HOME else app.vela.core.model.ShortcutKind.WORK
+            if (submit) { openShortcut(kind); return }
+            // While typing, the saved place is the one row, not businesses named "Take Me Home".
+            deps.shortcuts.get(kind)?.let { s ->
+                results = listOf(s.toPlace()); queries = emptyList(); contacts = emptyList(); openData = false; searching = false
+                invalidate()
+                return
+            }
+        }
+        val text = when (intent) {
+            is app.vela.core.search.QueryIntent.NavigateTo -> intent.query
+            is app.vela.core.search.QueryIntent.Search -> intent.query
+            else -> raw
+        }.ifBlank { raw }
+        val openTop = submit && intent is app.vela.core.search.QueryIntent.NavigateTo
         // Only a submit shows the spinner: while typing the previous rows stay up and are
         // replaced when the next answer lands, the way the Google app's list behaves.
         if (submit) { searching = true; invalidate() }
@@ -149,6 +180,7 @@ class SearchCarScreen(
                 ContactAddresses.matches(text, 2)
             } else emptyList()
             var foundQueries: List<String> = emptyList()
+            var open = false
             var found: List<Place> = try {
                 if (submit) {
                     deps.mapDataSource.search(text, near).places
@@ -161,22 +193,44 @@ class SearchCarScreen(
             } catch (e: CancellationException) {
                 throw e // superseded by a newer keystroke: never publish its rows
             } catch (e: Exception) {
-                emptyList()
+                // Google refused it, the reply failed or there is no signal: answered as the phone
+                // answers it. While typing only the downloaded places archives are read.
+                open = true
+                CarOpenSearch.find(deps, text, near, stream = submit).also {
+                    android.util.Log.i("VelaSearch", "car search: Google ${if (e is app.vela.core.data.google.GoogleRefusedException) "refused" else "failed"}; open map data has ${it.size}")
+                }
             }
-            // No signal, or the online answer came back empty: the downloaded packs, the way the
-            // phone's offline search reads them (a typed address leads, then places). The data
-            // source never reads the packs itself, so without this the car found nothing offline.
-            if (found.isEmpty() && foundQueries.isEmpty()) {
+            // Google answered with nothing: the downloaded packs, the way the phone's offline
+            // search reads them (a typed address leads, then places). The data source never reads
+            // the packs itself.
+            if (!open && found.isEmpty() && foundQueries.isEmpty()) {
                 found = withContext(Dispatchers.IO) { offlineSearch(text, near) }
             }
             ensureActive()
             contacts = foundContacts
             results = found
             queries = foundQueries
+            openData = open
             searching = false
             invalidate()
             fillFuelPrices(found)
+            // "Navigate to X": the top hit's route preview, with the list behind it for a wrong one.
+            if (openTop) found.firstOrNull()?.let { p -> screenManager.push(RoutePreviewCarScreen(carContext, deps, p.name, p.location, p)) }
         }
+    }
+
+    /** "Take me home" or "go to work": the saved shortcut's route preview, or a line saying it is not set. */
+    private fun openShortcut(kind: app.vela.core.model.ShortcutKind) {
+        val s = deps.shortcuts.get(kind)
+        if (s == null) {
+            results = emptyList(); queries = emptyList(); contacts = emptyList(); openData = false; searching = false
+            unset = carContext.appString(if (kind == app.vela.core.model.ShortcutKind.HOME) app.vela.R.string.car_home_unset else app.vela.R.string.car_work_unset)
+            invalidate()
+            return
+        }
+        searching = false
+        invalidate()
+        screenManager.push(RoutePreviewCarScreen(carContext, deps, s.name, s.location, address = s.address))
     }
 
     /** UK gas stations get their price once the Fuel Finder file is ready (SPEC 5.8); the rows
@@ -195,10 +249,17 @@ class SearchCarScreen(
         invalidate()
         searchJob = lifecycleScope.launch {
             val near = deps.locationProvider.lastKnown()
-            val hit = runCatching { deps.mapDataSource.search(e.address, near).places.firstOrNull() }.getOrNull()
+            val hit = try {
+                deps.mapDataSource.search(e.address, near).places.firstOrNull()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (x: Exception) {
+                // Google refused it or the reply failed: the open search knows addresses.
+                CarOpenSearch.find(deps, e.address, near, stream = false).firstOrNull()
+            }
             searching = false
             if (hit != null) {
-                screenManager.push(RoutePreviewCarScreen(carContext, deps, e.name, hit.location))
+                screenManager.push(RoutePreviewCarScreen(carContext, deps, e.name, hit.location, hit))
             } else {
                 invalidate()
             }
@@ -206,10 +267,12 @@ class SearchCarScreen(
     }
 
     private fun offlineSearch(text: String, near: app.vela.core.model.LatLng?): List<Place> {
-        val addrs = if (app.vela.core.data.OfflineAddressStore.looksLikeAddress(text))
-            runCatching { deps.offlineAddresses.geocode(text, near, limit = 4) }.getOrDefault(emptyList()) else emptyList()
-        val pois = runCatching { deps.offlinePois.search(text, near, limit = 12) }.getOrDefault(emptyList())
-        return (addrs + pois).distinctBy { it.id }
+        val addrs = runCatching { deps.offlineAddresses.lookup(text, near, limit = 4) }.getOrDefault(emptyList())
+        // Places around the car only, as for a search Google refused (CarOpenSearch.AREA_M).
+        val pois = app.vela.core.data.OfflineRank.within(
+            runCatching { deps.offlinePois.search(text, near, limit = 12) }.getOrDefault(emptyList()), near, CarOpenSearch.AREA_M,
+        )
+        return (if (app.vela.core.data.OfflineAddressStore.leads(text, pois)) addrs + pois else pois + addrs).distinctBy { it.id }
     }
 
     private companion object {

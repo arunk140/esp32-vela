@@ -29,8 +29,8 @@ class MainActivity : ComponentActivity() {
     /** Apply the in-app language override to this Activity's resources (no-op when following the
      *  system locale) so `stringResource` resolves in the chosen language. */
     override fun attachBaseContext(newBase: Context) {
-        // Adaptive small-screen density first (a no-op on normal screens), then the language override.
-        super.attachBaseContext(AppLocale.wrap(app.vela.ui.AdaptiveDensity.wrap(newBase)))
+        // Adaptive small-screen density (none on normal screens) and the language, as one override.
+        super.attachBaseContext(AppLocale.wrap(newBase, app.vela.ui.AdaptiveDensity.override(newBase)))
     }
 
     /** The LIVE configuration, kept for the Compose tree. The manifest declares `configChanges`
@@ -59,21 +59,23 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         // A language change re-creates this Activity so the whole UI re-reads localized resources.
         AppLocale.onLocaleChanged = { recreate() }
+        AppLocale.shown.value = resources.configuration.locales.get(0)
         // Picture-in-picture mini map while navigating (user 2026-07-24, the Google Maps
         // behavior): on Android 12+ the system auto-enters PiP on Home/gesture-up whenever the
         // params say so, so keep autoEnter in lockstep with the nav state; pre-12 the
         // onUserLeaveHint below calls enterPictureInPictureMode by hand. Everything is
         // best-effort (runCatching): a launcher or ROM that forbids PiP just falls back to the
         // notification-only background nav that already works.
+        // No mini map while a car session is up: the car screen already shows the drive, and the
+        // phone's map would render beside the car's.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
             lifecycleScope.launch {
-                var last: Boolean? = null
-                vm.state.collect { s ->
-                    if (s.navigating != last) {
-                        last = s.navigating
-                        runCatching { setPictureInPictureParams(pipParams(s.navigating)) }
-                            .onFailure { android.util.Log.w("VelaPip", "setPictureInPictureParams failed", it) }
-                    }
+                kotlinx.coroutines.flow.combine(
+                    vm.state.map { it.navigating }.distinctUntilChanged(),
+                    app.vela.car.CarBridge.liveState,
+                ) { navigating, car -> navigating && !car }.distinctUntilChanged().collect { pip ->
+                    runCatching { setPictureInPictureParams(pipParams(pip)) }
+                        .onFailure { android.util.Log.w("VelaPip", "setPictureInPictureParams failed", it) }
                 }
             }
         }
@@ -101,11 +103,13 @@ class MainActivity : ComponentActivity() {
                     .onFailure { android.util.Log.w("VelaLock", "turn wake failed", it) }
             }
         }
+        app.vela.ui.AppVisibility.screenOn.value = getSystemService(android.os.PowerManager::class.java)?.isInteractive != false
         androidx.core.content.ContextCompat.registerReceiver(
-            this, screenOn, android.content.IntentFilter(Intent.ACTION_SCREEN_ON),
+            this, screenOn, android.content.IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) },
             androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         handleIntent(intent)
+        app.vela.diag.DevCommands.attach(this, vm) // the adb developer commands act on this map
         // After the intent, before the map exists: a link keeps the camera, anything else opens
         // on the view chosen in Settings > Map.
         vm.openStartView()
@@ -180,7 +184,7 @@ class MainActivity : ComponentActivity() {
         super.onUserLeaveHint()
         // Pre-Android-12 manual PiP entry (12+ auto-enters via the params above).
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S &&
-            vm.state.value.navigating
+            vm.state.value.navigating && !app.vela.car.CarBridge.live
         ) {
             runCatching { enterPictureInPictureMode(pipParams(true)) }
                 .onFailure { android.util.Log.w("VelaPip", "enterPictureInPictureMode failed", it) }
@@ -201,9 +205,13 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** The screen came on: the power button gives a drive its keep-awake back after a turn wake. */
+    /** The screen came on: the power button gives a drive its keep-awake back after a turn wake.
+     *  On and off both go to [app.vela.ui.AppVisibility.screenOn], for a recorded drive's notes. */
     private val screenOn = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            val on = intent.action != Intent.ACTION_SCREEN_OFF
+            app.vela.ui.AppVisibility.screenOn.value = on
+            if (!on) return
             val s = vm.state.value
             app.vela.ui.LockScreenNav.userActive(this@MainActivity, s.navigating && !s.navPaused, screenOn = true)
         }
@@ -222,6 +230,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(screenOn) }
+        if (isFinishing) app.vela.diag.DevCommands.detach(this)
         super.onDestroy()
     }
 
@@ -230,6 +239,10 @@ class MainActivity : ComponentActivity() {
         app.vela.ui.AppVisibility.foreground.value = true
         app.vela.device.DeviceService.start(this)
         app.vela.device.watch.WatchService.start(this)
+        // A car connected with the phone locked can leave the car's location service refused or
+        // without location; started again from the foreground it gets it, and keeps it once the
+        // phone locks again (issue #1099).
+        app.vela.service.NavigationService.holdForCar(this)
     }
 
     override fun onStop() {
@@ -285,6 +298,8 @@ class MainActivity : ComponentActivity() {
         // A GPX file opened or shared with Vela: ride its track (TrackRide).
         gpxUri(intent)?.let { vm.openGpxFile(it); return }
         when (intent?.action) {
+            // The car notification's ask for location all the time.
+            app.vela.ui.CarAllTime.ACTION -> app.vela.ui.CarAllTime.asked.value = true
             // A trip pinned to the home screen from the route picker (issue #675).
             app.vela.ui.TripShortcut.ACTION -> app.vela.ui.TripShortcut.read(intent)?.let { (points, mode) -> vm.openTripShortcut(points, mode) }
             Intent.ACTION_VIEW -> {

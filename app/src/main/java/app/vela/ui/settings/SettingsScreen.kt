@@ -17,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.vela.ui.map.MapViewModel
 import app.vela.ui.settings.sections.AboutSettingsScreen
+import app.vela.ui.settings.sections.AndroidAutoSettingsScreen
 import app.vela.ui.settings.sections.AppearanceSettingsScreen
 import app.vela.ui.settings.sections.BackupSettingsScreen
 import app.vela.ui.settings.sections.PrivacySettingsScreen
@@ -108,6 +109,7 @@ fun SettingsScreen(vm: MapViewModel, navController: androidx.navigation.NavHostC
                         SettingsSection.NAVIGATION -> NavigationSettingsScreen(vm, onBack = toHub)
                         SettingsSection.DEVICE -> DeviceSettingsScreen(onBack = toHub)
                         SettingsSection.VOICE -> VoiceSettingsScreen(vm, onBack = toHub, openLibrary = openVoiceLibrary)
+                        SettingsSection.ANDROID_AUTO -> AndroidAutoSettingsScreen(onBack = toHub)
                         // Quick search buttons is a page under Search: pushed on top of it, so Back
                         // returns to Search, the one stack deeper than map, hub, page.
                         SettingsSection.SEARCH -> SearchSettingsScreen(

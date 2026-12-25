@@ -12,10 +12,12 @@ import app.vela.core.model.DayBusyness
 import app.vela.core.model.Department
 import app.vela.core.model.HourBusyness
 import app.vela.core.model.LatLng
+import app.vela.core.model.isAreaOrAddress
 import app.vela.core.model.Place
 import app.vela.core.model.PopularTimes
 import app.vela.core.model.SearchResult
 import app.vela.core.model.SimilarPlace
+import app.vela.core.util.PlaceNames
 import app.vela.core.model.distanceTo
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -38,20 +40,25 @@ object SearchParser {
         root: JsonElement,
         near: LatLng? = null,
         paths: Map<String, List<Int>> = Calibration.DEFAULT_PATHS,
+        /** Sort nearest first ([NEAREST]). Off keeps Google's order and still measures distances. */
+        rank: Boolean = true,
     ): SearchResult {
         // A fundamentally wrong envelope (consent wall, error page) is a real
         // calibration problem; an otherwise-valid response with no matches is just
         // "no results" and must NOT be reported as a calibration error.
         if (root !is JsonArray) throw CalibrationNeededException("search: response not a JSON array")
+        val corrected = root.atPath(pathOf(paths, "echo")).str()?.trim()
+            ?.takeIf { it.isNotEmpty() && PlaceNames.normalized(it) != PlaceNames.normalized(query) }
         val entries: List<JsonElement> =
             root.atPath(pathOf(paths, "results")).arr()?.takeIf { it.isNotEmpty() }
                 ?: atThisPlaceEntries(root, paths) // an address → the business AT it
                 ?: singleResultEntry(root, paths)
                 ?: findResultsArray(root, paths)
-                ?: return SearchResult(query, emptyList())
+                ?: return SearchResult(query, emptyList(), corrected = corrected)
 
         val focused = root.atPath(pathOf(paths, "results")).arr().isNullOrEmpty()
-        val places = entries.mapNotNull { entry -> toPlace(entry, near, paths) }
+        // A business that hides its address has a stand-in point: it is set aside (unlocated).
+        val (unlocated, places) = entries.mapNotNull { entry -> toPlace(entry, near, paths) }.partition { it.locationHidden }
         // "People also search for" is a sibling of a FOCUSED result (root [2][11][0]) — absent
         // from multi-result lists. When present, attach it to the primary (first) place so its
         // sheet can show the related-places row.
@@ -63,8 +70,10 @@ object SearchParser {
         // branches sit in its "People also search for" row under their own names ("Khao Peeyo",
         // "Khao peeyo Restaurant & Banquet Hall"). Those whose name carries the whole query join the
         // results; the rest stay in the row.
-        val also = if (focused && places.size == 1)
-            root.atPath(pathOf(paths, "alsoSearched")).arr()?.mapNotNull { e -> if (e is JsonArray) toPlace(e, near, paths) else null }.orEmpty()
+        // An area or an address (Place.isAreaOrAddress) has no branches, and Google's site shows it
+        // alone ("paris" opens the city, without bakeries named for it).
+        val also = if (focused && places.size == 1 && !places[0].isAreaOrAddress())
+            root.atPath(pathOf(paths, "alsoSearched")).arr()?.mapNotNull { e -> if (e is JsonArray) toPlace(e, near, paths)?.takeUnless { it.locationHidden } else null }.orEmpty()
         else emptyList()
         val withSimilar = if (also.isNotEmpty()) withSimilar0 + otherBranches(query, also, places[0]) else withSimilar0
         // Order nearest-first, BUT within the same ~120 m (a shopping center / one address) rank by
@@ -75,17 +84,50 @@ object SearchParser {
         // bucket and the whole list would re-sort by review count — but callers without a bias point
         // (PopularTimesParser's focused name+address lookup) rely on Google's RESPONSE ORDER, where the
         // FIRST entry is the focused result; re-ranking grafted a busier neighbor's data onto it.
-        val ranked = if (near == null) withSimilar else withSimilar.sortedWith(
-            compareBy<Place>(
-                { it.distanceMeters?.let { d -> (d / 120.0).toLong() } ?: Long.MAX_VALUE }, // 120 m distance buckets
-                { -(it.reviewCount ?: 0) },                                                 // within a bucket: more reviews first
-                { it.distanceMeters ?: Double.MAX_VALUE },                                   // then exact distance
-            ),
-        )
+        val ranked = if (near == null || !rank) withSimilar else withSimilar.sortedWith(NEAREST)
         val stripped = focused && places.size == 1 && root.at(0, 1, 0, 14, 99).arr() == null
         return SearchResult(query, ranked, strippedFocus = stripped, focusedSingle = focused && places.size == 1,
-            focus = places.firstOrNull().takeIf { focused && places.size == 1 })
+            focus = places.firstOrNull().takeIf { focused && places.size == 1 }, corrected = corrected, unlocated = unlocated)
     }
+
+    /** Nearest first in 120 m buckets, more reviews first within a bucket, then exact distance.
+     *  Reads [Place.distanceMeters]; a place without one sorts last. */
+    private val NEAREST = compareBy<Place>(
+        { it.distanceMeters?.let { d -> (d / 120.0).toLong() } ?: Long.MAX_VALUE },
+        { -(it.reviewCount ?: 0) },
+        { it.distanceMeters ?: Double.MAX_VALUE },
+    )
+
+    /** [places] with their distance measured from [from], ordered by [NEAREST]. The branch list
+     *  merges pages ranked from different points, so it is measured again from one. */
+    fun rankNearest(places: List<Place>, from: LatLng): List<Place> =
+        places.map { it.copy(distanceMeters = from.distanceTo(it.location)) }.sortedWith(NEAREST)
+
+    /** Where a name search asks for the other branches of the place Google focused. The focus
+     *  itself when it is inside the searched window (half of [spanMeters], at least half of
+     *  [branchSpanMeters], around [anchor]); otherwise [anchor], so a focus Google picked far
+     *  away does not move the whole list there. */
+    fun branchCenter(focus: LatLng, anchor: LatLng, spanMeters: Double?, branchSpanMeters: Double): LatLng {
+        return if (anchor.distanceTo(focus) <= searchReach(spanMeters, branchSpanMeters)) focus else anchor
+    }
+
+    /** Whether [rows] hold a branch of [focus] near [anchor]: a place with exactly its name, more
+     *  than 50 m from it and within [reachM] of [anchor]. A second entry for a landmark under the
+     *  same name ("Golden Gate Bridge") is far from the user too, and is no such branch. */
+    fun hasBranchNear(focus: Place, rows: List<Place>, anchor: LatLng, reachM: Double): Boolean =
+        rows.any { nameKey(it.name) == nameKey(focus.name) && it.location.distanceTo(focus.location) > 50.0 && it.location.distanceTo(anchor) <= reachM }
+
+    /** How far from the user (or the view) a search reaches: half its window, at least half of [branchSpanMeters]. */
+    fun searchReach(spanMeters: Double?, branchSpanMeters: Double): Double = maxOf((spanMeters ?: branchSpanMeters) / 2, branchSpanMeters / 2)
+
+    /** [rows] with [focus] first: the row that is it (its feature id, or its name within 50 m). */
+    fun focusFirst(focus: Place, rows: List<Place>): List<Place> {
+        val i = rows.indexOfFirst { (focus.featureId != null && it.featureId == focus.featureId) || (nameKey(it.name) == nameKey(focus.name) && it.location.distanceTo(focus.location) < 50.0) }
+        return if (i <= 0) rows else listOf(rows[i]) + rows.filterIndexed { j, _ -> j != i }
+    }
+
+    /** [places] ordered by [NEAREST], from the distances they already carry. */
+    fun rankByDistance(places: List<Place>): List<Place> = places.sortedWith(NEAREST)
 
     private fun nameKey(t: String) = t.lowercase().filter { it.isLetterOrDigit() }
 
@@ -148,6 +190,59 @@ object SearchParser {
         return entries.ifEmpty { null }
     }
 
+    /** What Google lists "At this place" on an address it answered: the address's own node
+     *  ([address], at `single`) and every business at it ([places], Google's order). `atThisPlace`
+     *  holds lists of place nodes (`[68][0][j]`, 11 at the fixture address), of which a search
+     *  snaps to the first ([atThisPlaceEntries]). */
+    data class AtThisPlace(val address: Place?, val places: List<Place>)
+
+    /** [AtThisPlace] of [root], or null when the reply lists no business at an address. A listed
+     *  node has no address and no country, and its point is the address's: it is never set aside
+     *  as a business hiding its address ([locationHidden]). */
+    fun atThisPlace(root: JsonElement, paths: Map<String, List<Int>> = Calibration.DEFAULT_PATHS): AtThisPlace? {
+        val list = root.atPath(pathOf(paths, "atThisPlace")).arr() ?: return null
+        val places = list.flatMap { item -> (item as? JsonArray).orEmpty() }
+            .mapNotNull { node -> toPlace(JsonArray(listOf(JsonNull, node)), null, paths)?.copy(locationHidden = false) }
+            .distinctBy { it.featureId ?: it.id }
+        if (places.isEmpty()) return null
+        val address = root.atPath(pathOf(paths, "single"))?.let { toPlace(JsonArray(listOf(JsonNull, it)), null, paths) }
+        return AtThisPlace(address, places)
+    }
+
+    /**
+     * A business that hides its address: no address, no country ([region], `[243]`) and a phone
+     * number or a website. Google gives it a stand-in point (one sat 600 km out at sea) and its own
+     * page shows no pin and no Directions. An ocean has no address and no country either, but no
+     * phone or website; a lake or a peak has a country. The `unlocatedPlaces` dial at 0 keeps the
+     * point as if it were real.
+     */
+    internal fun locationHidden(address: String?, region: String?, phone: String?, website: String?): Boolean =
+        address.isNullOrBlank() && region.isNullOrBlank() && (!phone.isNullOrBlank() || !website.isNullOrBlank()) &&
+            app.vela.core.config.CalibrationStore.latest.tune("unlocatedPlaces", 1.0) >= 0.5
+
+    /** The review counts by stars at `ratingHistogram` (1-star first) in [Place.ratingHistogram]'s
+     *  order, 5-star first. Null unless there are five counts and one is above 0. */
+    internal fun histogramOf(e: JsonElement?): List<Int>? {
+        val a = e as? JsonArray ?: return null
+        if (a.size != 5) return null
+        val counts = a.map { c -> c.int()?.takeIf { it >= 0 } ?: return null }
+        return counts.takeIf { it.sum() > 0 }?.reversed()
+    }
+
+    private fun placeTypeOf(e: JsonElement?): String? = e.str()?.takeIf { it.startsWith("SearchResult.TYPE_") && it.length <= 64 }
+
+    /** The fuel price at [88][0], for a gas station only. Other places put other text there: a
+     *  vacation rental its guest count ("Sleeps 6"), a UK station a fuel label. With no type in
+     *  the reply the text needs a currency sign. A digit and 24 letters at most either way. */
+    internal fun fuelPriceOf(text: String?, placeType: String?): String? {
+        val t = text?.trim()?.takeIf { it.any(Char::isDigit) && it.length <= 24 } ?: return null
+        return when (placeType) {
+            null -> t.takeIf { s -> s.any { Character.getType(it) == Character.CURRENCY_SYMBOL.toInt() } }
+            app.vela.core.data.FuelGb.GAS_STATION_TYPE -> t
+            else -> null
+        }
+    }
+
     private fun toPlace(entry: JsonElement, near: LatLng?, paths: Map<String, List<Int>>): Place? {
         fun field(key: String): JsonElement? = entry.atPath(pathOf(paths, key))
         val name = field("name").str() ?: return null
@@ -166,41 +261,45 @@ object SearchParser {
         val s118 = field("status118").str()
         val statusStr = rich ?: s118 ?: field("openStatus").str()
         val sv = svThumb(entry)
+        // The full address with city, state and ZIP as one line; else the component array joined
+        // (without any component that is just the business name); else the street line. Some
+        // places' address starts with the business name ("Safeway, 1451 W Covell Blvd"), which the
+        // sheet already shows on its own line, so that prefix is stripped.
+        val address = (field("address").str()
+            ?: field("addressComponents").arr()?.mapNotNull { it.str() }
+                ?.filterNot { it.equals(name, ignoreCase = true) }?.joinToString(", ")?.ifBlank { null }
+            ?: field("addressComponents").at(0).str())
+            ?.let { addr -> stripNamePrefix(addr, name) }
+        val phone = field("phone").str()
+        val website = field("website").str()
+        val hidden = locationHidden(address, field("region").str(), phone, website)
         return Place(
             id = "g:" + name.hashCode() + ":" + (lat * 1e4).toInt(),
             name = name,
             location = loc,
             category = field("category").str(),
-            // Full address incl. city/state/zip — clean one-liner, else join the
-            // component array (dropping any component that's just the business name), else the street line.
-            // Some places' formatted address is prefixed with the business NAME ("Safeway, 1451 W Covell Blvd");
-            // the sheet already shows the name on its own line, so strip that prefix — else it reads twice.
-            address = (field("address").str()
-                ?: field("addressComponents").arr()?.mapNotNull { it.str() }
-                    ?.filterNot { it.equals(name, ignoreCase = true) }?.joinToString(", ")?.ifBlank { null }
-                ?: field("addressComponents").at(0).str())
-                ?.let { addr -> stripNamePrefix(addr, name) },
+            address = address,
             rating = field("rating").dbl(),
             reviewCount = field("reviewCount").int(),
+            ratingHistogram = histogramOf(field("ratingHistogram")),
             priceText = field("priceText").str(),
             // Google's search response carries price as a dollar *range* ("$10–20" at
             // [1][4][2]), not the classic 1–4 level, so derive a comparable 1–4 from the
             // label (its lower bound, or the count of '$' for the "$$" symbol style) — the
             // price filter has nothing to compare against otherwise.
             priceLevel = priceLevelOf(field("priceText").str()),
-            // Gas stations carry a live fuel price ("$5.34/Regular"); sanity-gate on a digit so
-            // a shape drift can never put a stray label where the UI expects a price.
-            fuelPrice = field("fuelPrice").str()?.trim()?.takeIf { it.any(Char::isDigit) && it.length <= 24 },
+            // Gas stations carry a live fuel price ("$5.34/Regular") ([fuelPriceOf]).
+            fuelPrice = fuelPriceOf(field("fuelPrice").str(), placeTypeOf(field("placeType"))),
             // The reply's own type and country (SPEC 5.8): the same in every app language, so a
             // UK gas station is found as one whatever its category reads.
-            placeType = field("placeType").str()?.takeIf { it.startsWith("SearchResult.TYPE_") && it.length <= 64 },
+            placeType = placeTypeOf(field("placeType")),
             countryCode = field("countryCode").str()?.takeIf { it.length == 2 && it.all(Char::isLetter) }?.uppercase(),
-            website = field("website").str(),
+            website = website,
             // Action link (Book/Reserve/Order) — only when there's a real http(s) URL, so a
             // shape change can never render a button that opens garbage.
             actionUrl = field("actionUrl").str()?.takeIf { it.startsWith("http", ignoreCase = true) },
             actionLabel = field("actionLabel").str()?.trim()?.ifBlank { null }?.takeIf { it.length <= 30 },
-            phone = field("phone").str(),
+            phone = phone,
             // Open/closed comes from the STATUS TEXT, matched against the request language's
             // keyword table (parseOpenNow) — the same string the user sees, so the color can
             // never contradict the words. The numeric "status codes" pinned 2026-07-03
@@ -250,7 +349,8 @@ object SearchParser {
             editorialSummary = field("editorialSummary").str()?.trim()?.ifBlank { null },
             ownerDescription = field("ownerDescription").str()?.trim()?.ifBlank { null },
             popularTimes = parsePopularTimes(entry, paths),
-            distanceMeters = near?.distanceTo(loc),
+            distanceMeters = if (hidden) null else near?.distanceTo(loc),
+            locationHidden = hidden,
         )
     }
 

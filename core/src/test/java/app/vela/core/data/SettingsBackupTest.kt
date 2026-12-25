@@ -14,8 +14,12 @@ class SettingsBackupTest {
     fun choicesTipsAndVoiceLevelsAreKept() {
         for ((file, k) in listOf(
             "vela_settings" to "theme_mode", "vela_settings" to "voice_volume", "vela_settings" to "ui_font_name",
-            "vela_settings" to "offline_storage", "vela_settings" to "saved_pin_tip_done", "vela_units" to "imperial",
+            "vela_settings" to "saved_pin_tip_done", "vela_settings" to "faster_route_auto",
+            "vela_settings" to "faster_route_min_save", "vela_settings" to "car_phone_map", "vela_settings" to "route_line_width",
+            "vela_settings" to "car_lanes_on", "vela_settings" to "car_route_bar_on", "vela_settings" to "car_speed_on",
+            "vela_units" to "imperial",
             "vela_onboarding" to "welcome_done", "vela_onboarding" to "donate_prompt_done", "vela_onboarding" to "voice_prompt_done",
+            "vela_onboarding" to "whats_new_after_update",
             "vela_notices" to "dismissed", "vela_voice_level" to "en_US-amy:0",
         )) assertTrue("$file/$k", SettingsBackup.keep(file, k, places = false))
     }
@@ -23,9 +27,10 @@ class SettingsBackupTest {
     @Test
     fun machineStateIsNeverKept() {
         for (k in listOf("first_ms", "last_update_check_ms", "texture_render_auto_ms", "region_autopatch_at",
-                "update_dismissed_code", "last_seen_version", "whats_new_after_update", "open_links_build",
+                "region_autowhole_owed", "region_autowhole_tries", "update_dismissed_code", "last_seen_version", "open_links_build",
                 "map_init_crashes", "map_init_inflight", "popular_times_misses", "sim_location", "demo_drive",
-                "google_session_started", "browser_viewport", "google_limited_session", "theme_sun_lat", "theme_sun_lng", "theme_sun_at", "location_prompt_done",
+                "google_session_started", "browser_viewport", "google_limited_session",
+                "popular_blank_verdict", "popular_blank_checked_at", "popular_blank_session", "theme_sun_lat", "theme_sun_lng", "theme_sun_at", "location_prompt_done",
                 "notif_prompt_done", "asr_load_strikes_en", "asr_model_bad_en", "")) {
             assertFalse(k, SettingsBackup.keep("vela_settings", k, places = true))
             assertFalse(k, SettingsBackup.keep("vela_onboarding", k, places = true))
@@ -33,10 +38,20 @@ class SettingsBackupTest {
     }
 
     @Test
+    fun whereThisPhoneKeepsItsDownloadsIsNotCarried() {
+        // Set on import it would point the stores at another volume without moving the files, and
+        // every downloaded region would read as gone.
+        assertFalse(SettingsBackup.keep("vela_settings", "offline_storage", places = true))
+        val got = ok("""{"format":"vela-settings","version":1,"places":false,"files":{
+            "vela_settings":{"offline_storage":{"t":"s","v":"sd"},"theme_mode":{"t":"s","v":"dark"}}}}""")
+        assertEquals(mapOf("theme_mode" to "dark"), got.prefs["vela_settings"])
+        assertTrue(SettingsBackup.resets(mapOf("vela_settings" to setOf("offline_storage")), got).isEmpty())
+    }
+
+    @Test
     fun placesFollowTheSwitch() {
         for ((file, k) in listOf("vela_shortcuts" to "home", "vela_saved_routes" to "routes", "vela_recents" to "q",
-                "vela_recent_places" to "p", "vela_settings" to "parking_lat", "vela_settings" to "start_view_loc",
-                "vela_settings" to "trip_names")) {
+                "vela_recent_places" to "p", "vela_settings" to "parking_lat", "vela_settings" to "parking_history", "vela_settings" to "start_view_loc")) {
             assertTrue("$file/$k on", SettingsBackup.keep(file, k, places = true))
             assertFalse("$file/$k off", SettingsBackup.keep(file, k, places = false))
         }
@@ -79,13 +94,13 @@ class SettingsBackupTest {
     fun placesOffLeavesThemOutOfTheFile() {
         val text = SettingsBackup.encode(
             mapOf(
-                "vela_settings" to mapOf("theme_mode" to "dark", "parking_lat" to 38.5449f, "trip_names" to "Work|Gym"),
+                "vela_settings" to mapOf("theme_mode" to "dark", "parking_lat" to 38.5449f, "start_view_loc" to "Work|Gym", "parking_history" to "38.5450,-121.7405,1700000000000"),
                 "vela_shortcuts" to mapOf("home" to "Davis"),
                 "vela_recents" to mapOf("q" to "coffee"),
             ),
             font = null, places = false, appVersion = "0.5.1",
         )
-        for (s in listOf("38.5449", "Work|Gym", "Davis", "coffee", "vela_shortcuts", "vela_recents")) assertFalse(s, text.contains(s))
+        for (s in listOf("38.5449", "38.5450", "parking_history", "Work|Gym", "Davis", "coffee", "vela_shortcuts", "vela_recents")) assertFalse(s, text.contains(s))
         assertTrue(text.contains("theme_mode"))
         assertFalse(ok(text).places)
     }

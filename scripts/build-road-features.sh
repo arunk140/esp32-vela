@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build + publish ONE region's ROAD FEATURES file (traffic lights, stop signs, level crossings,
 # speed humps, fixed speed cameras) to the `road-features` GitHub release, and emit/merge its
-# manifest entry. These used to be live Overpass queries from every phone at street zoom and along
+# manifest entry. From the same extract it builds the region's station table for the
+# `osm-stations` release (scripts/build-osm-stations.sh). These used to be live Overpass queries from every phone at street zoom and along
 # every driven route (issue #304); now they come from the same Geofabrik extract the place packs
 # use, baked once per region on CI, and the app downloads the small file for the region it is in.
 #
@@ -26,6 +27,18 @@ bash "$ROOT/scripts/fetch-pbf.sh" "$URL" "$WORK/region.osm.pbf"
 # [S,W,N,E] from the declared extract region (header.boxes), same rule as every other bake.
 read -r MINLON MINLAT MAXLON MAXLAT < <(osmium fileinfo -g header.boxes "$WORK/region.osm.pbf" | tr -d '()' | tr ',' ' ')
 BBOX="[$MINLAT,$MINLON,$MAXLAT,$MAXLON]"
+
+# The region's station table (SPEC 8, Stations from OSM) comes from the same extract, so it costs
+# no download of its own. A failure costs the region its station table only: the road features
+# below still build and publish. In emit mode the workflow names the station entry file
+# (STATIONS_ENTRY_OUT) and derives the stations manifest in its merge job.
+if [ "${MANIFEST_MODE:-merge}" != "emit" ]; then
+  mkdir -p "$WORK/stations-entries"; STATIONS_ENTRY_OUT="$WORK/stations-entries/$ID.json"
+fi
+if ! STATIONS_BBOX="$BBOX" STATIONS_OUT="$WORK/stations" STATIONS_ENTRY_OUT="${STATIONS_ENTRY_OUT:-}" \
+  bash "$ROOT/scripts/build-osm-stations.sh" "$ID" "$WORK/region.osm.pbf"; then
+  echo "::warning::$ID: the station table did not build or upload; the road features publish without it"
+fi
 
 echo "→ filtering road-feature nodes"
 osmium tags-filter "$WORK/region.osm.pbf" \
@@ -57,10 +70,16 @@ ASSET_URL="https://github.com/$REPO/releases/download/$TAG/$ID.bin"
 UPDATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "→ $ID: $COUNT features, ${SIZE_KB} KB, bbox $BBOX"
 
-gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
-  gh release create "$TAG" --repo "$REPO" --prerelease --title "Road features" \
-    --notes "Baked per-region road features (traffic lights, stop signs, level crossings, speed humps, speed cameras) from OpenStreetMap (ODbL) for on-device use. INFRA release - do not delete."
-gh release upload "$TAG" "$WORK/$ID.bin" --clobber --repo "$REPO"
+# Every GitHub call goes through gh_retry: the API budget is shared, and a 5xx on the upload
+# otherwise fails the region. A refused view reads as "no release", so view and create retry as a pair.
+source "$ROOT/scripts/gh-retry.sh"
+ensure_release() {
+  gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+    gh release create "$TAG" --repo "$REPO" --prerelease --title "Road features" \
+      --notes "Baked per-region road features (traffic lights, stop signs, level crossings, speed humps, speed cameras) from OpenStreetMap (ODbL) for on-device use. INFRA release - do not delete."
+}
+gh_retry ensure_release
+gh_retry gh release upload "$TAG" "$WORK/$ID.bin" --clobber --repo "$REPO"
 
 ENTRY="$(jq -nc --arg id "$ID" --arg name "$NAME" --arg url "$ASSET_URL" --argjson size "$SIZE_KB" --argjson bbox "$BBOX" \
   --argjson count "$COUNT" --arg updated "$UPDATED_AT" \
@@ -70,11 +89,12 @@ if [ "${MANIFEST_MODE:-merge}" = "emit" ]; then
   printf '%s\n' "$ENTRY" > "${ENTRY_OUT:?set ENTRY_OUT in emit mode}"
   echo "✓ built $ID, file uploaded, entry → $ENTRY_OUT (manifest merged separately)"
 else
-  gh release download "$TAG" --repo "$REPO" -p road-features-manifest.json -O "$WORK/manifest.json" 2>/dev/null \
-    || echo '{"regions":[]}' > "$WORK/manifest.json"
-  jq --argjson entry "$ENTRY" \
-    '.regions = ([.regions[] | select(.id != ($entry.id))] + [$entry])' \
-    "$WORK/manifest.json" > "$WORK/road-features-manifest.json"
-  gh release upload "$TAG" "$WORK/road-features-manifest.json" --clobber --repo "$REPO"
+  mkdir -p "$WORK/entries"
+  printf '%s\n' "$ENTRY" > "$WORK/entries/$ID.json"
+  bash "$ROOT/scripts/merge-road-features-manifest.sh" "$WORK/entries"
+  if [ -s "${STATIONS_ENTRY_OUT:-}" ]; then
+    bash "$ROOT/scripts/repair-osm-stations-manifest.sh" "$WORK/stations-entries" \
+      || echo "::warning::$ID: the station tables manifest was not rebuilt; the next bake derives it again"
+  fi
   echo "✓ published $ID"
 fi

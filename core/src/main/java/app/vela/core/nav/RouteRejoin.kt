@@ -76,6 +76,10 @@ object RouteRejoin {
             roadNamesLatin = old.roadNamesLatin + head.roadNamesLatin,
             exitSigns = head.exitSigns + old.exitSigns,
             stepNames = head.stepNames + old.stepNames,
+            stepPoints = head.stepPoints + old.stepPoints,
+            googleLegSides = old.googleLegSides,
+            diverges = head.diverges + old.diverges,
+            passLanes = head.passLanes + old.passLanes,
             made = "$MADE${headSteps.size - 1}",
         )
     }

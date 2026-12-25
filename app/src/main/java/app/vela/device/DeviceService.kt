@@ -56,6 +56,9 @@ import kotlin.math.roundToInt
  */
 @AndroidEntryPoint
 class DeviceService : Service() {
+    /** Text here follows the app's own language, and a change of it (SPEC 9.4). */
+    override fun getResources(): android.content.res.Resources = app.vela.ui.AppLocale.appResources ?: super.getResources()
+
 
     @Inject lateinit var navSession: NavSession
     @Inject lateinit var locationProvider: LocationProvider

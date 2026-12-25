@@ -21,27 +21,40 @@ A route that leads for its count says "Passes 2 fewer cameras than the fastest r
 alternates pane tags the route with the fewest. The Cameras chip in the route pickers' Avoid row
 is the Avoid surveillance cameras switch. Flipping it fetches the routes again.
 
+The first run asks about plate cameras on the same page as the Google question, with the badge
+shown: route around them (Avoid surveillance cameras), and warn near them (the heads-up card and
+the spoken line together). Both start off.
+
 During a drive the road-ahead bar marks the route's cameras ([chapter 11](11-drive-chrome.md)).
-On Android Auto each warning is also a toast, and the car map draws the route's plate cameras
-while the layer is on ([chapter 10](10-android-auto.md)).
+On Android Auto each warning is also a toast. While the layer is on, the car map draws the
+route's plate cameras during a drive and the ones in view with no route
+([chapter 10](10-android-auto.md)).
 
 ## Where the data comes from
 
 Plate cameras are OpenStreetMap nodes tagged `surveillance:type=ALPR`, most of them surveyed by
 the [DeFlock](https://deflock.me) project. `scripts/build-flock-cameras.py` bakes the world into
 one gzipped TSV of latitude, longitude, operator and facing in degrees. The APK bundles a July
-2026 snapshot of about 129,000 cameras, 93% with a facing, so the layer works on first launch.
+2026 snapshot of 128,773 cameras, 93% with a facing, so the layer works on first launch. The
+weekly file had about 160,000 by the end of November 2026.
 
 The `flock-cameras` workflow rebakes the file every Monday at 08:17 UTC
-([chapter 2](02-data-and-rebakes.md)). It asks Overpass for the whole set as CSV, tries the three
-servers twice, ten minutes apart, and keeps the published file when no full answer comes back.
-At launch `FlockCameras` loads the newer of the bundled and downloaded copies, then downloads the
-hosted one if its version is higher. Until the file has loaded, Overpass answers
+([chapter 2](02-data-and-rebakes.md)). It asks Overpass for the whole set as CSV: 7 MB, where the
+same reply as JSON is 59 MB and ran past the servers' gateway timeouts. It tries the three servers
+twice, ten minutes apart. No answer, or one under 90% of the published count, keeps the published
+file, so a reply cut short never replaces a full set. At launch `FlockCameras` loads the newer of
+the bundled and downloaded copies, deletes a download the bundled copy has passed, then downloads
+the hosted one if its version is higher. Until the file has loaded, Overpass answers
 (`OverpassAlprCameras`), with a 120 m corridor for route counts.
 
 Speed cameras are OSM `highway=speed_camera` nodes in the per-region `road-features` file,
-rebaked every 30 days. The phone downloads its region's file once and answers from memory
-(`RoadFeatures`). Overpass is asked only where no region exists.
+rebaked every 30 days. The phone downloads the file for the region it is in, again when the
+region is rebaked, and answers from memory (`RoadFeatures`). Overpass is asked only where no
+region exists. Every live Overpass query goes
+through `OverpassEndpoints`, which tries the public servers in order; when every one refuses (429
+or a 5xx), none is asked for a minute, so a refusing server is not asked again on every pan. The
+remote settings can replace the servers, change that minute or turn Overpass off
+([SPEC 11](../../SPEC.md#community-services)).
 
 Plate camera counts and alerts make no request. Each try of the side-street pass is a full
 directions request to the open router and to Google, so it is off by default and capped at six
@@ -52,9 +65,8 @@ per trip.
 ### On your route
 
 A plate camera is on a route when it is within 45 m of the line (`FlockCameras.along`) and faces
-along it. A 120 m corridor counted cameras on the parallel street a block over. A roadside
-reader sits within a lane or two of its road, and the far side of a divided highway is mostly
-beyond 45 m.
+along it. A roadside reader sits within a lane or two of its road, so 45 m keeps out the
+parallel street a block over and most of the far side of a divided highway.
 
 `CameraFacing` compares the facing with the bearing of the nearest route segment as undirected
 lines, and the camera counts when they differ by at most `MAX_AXIS_DIFF_DEG` (50). A reader
@@ -74,7 +86,17 @@ with the fewest cameras among those that qualify, with ties going to the faster 
 comparison uses traffic ETAs where they exist.
 
 The winner moves to the top and is selected, and the "Fastest" tag stays on the fastest row.
-When nothing qualifies, the order stands and the counts still show. Vela counts again when
+When nothing qualifies, the order stands and the counts still show.
+
+A saved route that leads the list stays there. Someone saved that way on purpose, and the camera
+map has gaps that person may know about. Its row shows its count from today's camera data like
+every other row, so a route with fewer cameras is one tap away. The side-street pass leaves the
+saved route alone, and a detour it finds on another route goes in as the second row, not
+selected. Tapping the "Avoid cameras" chip on in the route picker is a fresh ask for that trip,
+and then the saved route is ranked like any other. The ask ends when directions close, the chip
+turns off, a saved route is opened from the list, or the trip's end moves more than 150 m. The
+switch in Settings is a standing preference and never moves a saved route
+(`CameraRoutePlan.keepsSavedLead`). Vela counts again when
 a saved route moves to the front, a no-toll route joins the list, or naming turns changes
 a route's line. Starting a new search, closing directions, or starting a drive cancels pending
 camera comparisons and side-street trials.
@@ -95,7 +117,7 @@ The avoid rule only chooses among routes the routers offer. Try side streets aro
    avoid rule's cap, and the next cluster builds on it.
 4. Requests stop at `MAX_REQUESTS_PER_ROUTE` (4) per route and `MAX_REQUESTS` (6) per trip.
 5. The leader and each route's best result go through `CameraDetour.choose`, and the winner goes
-   to the top.
+   to the top, or second under a saved route that keeps the lead.
 
 The code has no road network and relies on the router's snap. A point that lands on the same
 road returns the same route and fails on its count. Each try is a multi-stop trip, so its time
@@ -120,15 +142,28 @@ Plate cameras are projected onto each driven route once, from memory, and heads 
 along it become one alert in the plural. The projection is keyed on the route's ends and length,
 so a traffic refresh of the same course does not repeat an alert. A drive started right after
 launch waits up to 60 s for the dataset. The card shows for 6 s. Both switches work with the map
-layer off. In Driving mode, with no route, both warnings read a straight line ahead of the car
-instead ([chapter 11](11-drive-chrome.md)).
+layer off.
 
 The speed camera warning needs the Speed cameras layer on and shows the same card. Its cameras
 come from a 150 m corridor of the road-features file and must project onto the route within
 40 m. They carry no direction.
 
 A warning turned on mid-drive applies to the current route at once. Spoken lines follow the
-spoken-directions setting. A recorded-trip replay raises no camera alerts.
+voice's three modes: On speaks the line, Alerts only plays a two-note chime in its place, and Off
+says nothing. A recorded-trip replay raises no camera alerts.
+
+### With no route
+
+Driving mode, the car screen with no route, and a drive on the car screen with no phone
+navigation to warn about it give the same warnings from the location fixes (`AheadAlerts`), so
+the car gets them with the phone locked. With no route the look ahead is a straight line 1.2 km
+along the car's course and 60 m wide. On a car-screen drive it is the next 1.2 km of the route,
+with the route's own 45 m and facing test. The look ahead is read again every 4 seconds or
+150 m, and each camera is announced once however often it is read. A camera past a bend ahead of
+the straight line is not seen until the bend is behind you. Speed cameras come from the
+downloaded road-features file only. The rules are in
+[SPEC 4.7, Alerts from the fixes](../../SPEC.md#alerts-from-the-fixes), and the drive's layout is
+in [chapter 11](11-drive-chrome.md#driving-mode).
 
 ### On the map and the bar
 
@@ -139,11 +174,13 @@ within 25 m of a drawn light or stop sign shifts up and right so both show. The 
 most `CONTROLS_ONSCREEN_CAP` (400) heads, nearest the center first.
 
 With the route chooser open or a drive running, the layer shows only the cameras on the shown
-routes. That set is computed once per set of routes. Recomputing it as the view moved kept a
-processor core busy for the whole drive.
+routes. That set is computed once per set of routes, so moving the view costs nothing. During a
+drive, badges hide with the other icons while the map swings through a turn and come back when
+it settles (Settings > Performance > Simplify the map in turns, on by default).
 
 The road-ahead bar marks a plate camera within 40 m that passes the facing test, and a speed
-camera within 40 m. [SPEC section 4.9](../../SPEC.md) has the remaining thresholds.
+camera within 40 m. [SPEC 4.9](../../SPEC.md#49-road-furniture-cameras-and-alerts) has the
+remaining thresholds.
 
 ## Limits
 

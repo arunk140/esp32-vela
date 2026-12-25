@@ -21,6 +21,7 @@ import app.vela.ui.map.MapScreen
 import app.vela.ui.map.MapViewModel
 import app.vela.ui.settings.SettingsScreen
 import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 /**
  * Root composable. One [MapViewModel] instance is shared between the map and
@@ -55,13 +56,39 @@ fun VelaRoot(vm: MapViewModel = hiltViewModel()) {
     val navController = androidx.navigation.compose.rememberNavController()
     val page by navController.currentBackStackEntryAsState()
     val showSettings = page?.destination?.route?.let { it != app.vela.ui.settings.MAP_ROUTE } == true
-    MapKeys.mapShowing = !showSettings
+    // While a car screen is up the map leaves composition, so the phone's MapView and its frame
+    // loops stop and the car's map has the GPU (CarPhoneMap); a card stands in. The map keys go
+    // with it, or a key meant for the card's button would reach a map that is gone.
+    val carLive by app.vela.car.CarBridge.liveState.collectAsStateWithLifecycle()
+    val mapHeld = CarPhoneMap.held(carLive)
+    MapKeys.mapShowing = !showSettings && !mapHeld
+    // For a recorded drive's `view:` note (MapViewModel).
+    androidx.compose.runtime.SideEffect { app.vela.ui.AppVisibility.settingsOver.value = showSettings }
+    // The map stops drawing under Settings (MapHidden) once no page on screen is the map's. While a
+    // page slides in or out, or a back gesture shows what is behind it, the map's page is on screen
+    // too, so the map moves under the slide.
+    LaunchedEffect(navController) {
+        navController.visibleEntries.collect { v ->
+            app.vela.ui.map.MapHidden.page.value =
+                v.isNotEmpty() && v.none { it.destination.route == app.vela.ui.settings.MAP_ROUTE }
+        }
+    }
     val rootContext = androidx.compose.ui.platform.LocalContext.current
     // Over a locked phone (a drive on the lock screen), Settings waits for the unlock.
     val openSettings: () -> Unit = {
         app.vela.ui.LockScreenNav.unlockThen(rootContext) {
             navController.navigate(app.vela.ui.settings.SettingsSection.HUB.route) { launchSingleTop = true }
         }
+    }
+    // The drive's step list opens Settings > Navigation with the hub one Back away (issue #1121).
+    androidx.compose.runtime.DisposableEffect(navController) {
+        app.vela.ui.nav.DriveActions.openNavigationSettings = {
+            app.vela.ui.LockScreenNav.unlockThen(rootContext) {
+                navController.navigate(app.vela.ui.settings.SettingsSection.HUB.route) { launchSingleTop = true }
+                navController.navigate(app.vela.ui.settings.SettingsSection.NAVIGATION.route)
+            }
+        }
+        onDispose { app.vela.ui.nav.DriveActions.openNavigationSettings = null }
     }
     // Location permission launcher for onboarding. The map no longer fires the raw system dialog on
     // its own (see MapScreen); this owns the first ask. A grant starts location immediately (coarse-
@@ -166,6 +193,10 @@ fun VelaRoot(vm: MapViewModel = hiltViewModel()) {
         // opaque overlay. Swapping the two out instead disposed the remembered MapLibre MapView, so
         // returning from Settings rebuilt the map from scratch and it snapped back to the stale
         // center at the default zoom, losing the user's pan/zoom (a reported bug).
+        // The card while a car screen is up (mapHeld, above); the map's saveable state is kept for
+        // its return.
+        val mapState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+        if (mapHeld) CarPhoneCard(vm, backActive = !showSettings) else mapState.SaveableStateProvider("map") {
         MapScreen(
             vm = vm,
             onOpenSettings = openSettings,
@@ -178,7 +209,11 @@ fun VelaRoot(vm: MapViewModel = hiltViewModel()) {
                 }
             },
         )
+        }
         SettingsScreen(vm = vm, navController = navController)
+        CarPromptCheck(vm)
+        CarAllTimePrompt()
+        KeepUpdatingCheck(vm)
         if (!showSettings) {
             // Location is asked via the system dialog fired above (no rationale screen). The voice
             // offer is the next step once that's answered.
@@ -213,6 +248,23 @@ fun VelaRoot(vm: MapViewModel = hiltViewModel()) {
                         app.vela.ui.WhatsNew.dismiss(context)
                     },
                     onDismiss = { app.vela.ui.WhatsNew.dismiss(context) },
+                )
+            } else if (Onboarding.keepUpdatingPrompt.value != null && !app.vela.ui.theme.AppTheme.navigating.value && !DrivingMode.on.value) {
+                // Google's developer verification (SPEC 15, Keep Vela updating): once on a phone
+                // with Google's verifier, and after an update that did not install.
+                KeepUpdatingPrompt(Onboarding.keepUpdatingPrompt.value ?: app.vela.update.KeepUpdating.Prompt.NOTICE)
+            } else if (Onboarding.carPrompt.value != null && !app.vela.ui.theme.AppTheme.navigating.value && !DrivingMode.on.value) {
+                // Once, on a launch with no other prompt, never in a drive (CarPromptCheck).
+                CarPrompt(
+                    kind = Onboarding.carPrompt.value ?: app.vela.car.CarState.NOT_RECORDED,
+                    onOpen = {
+                        Onboarding.dismissCarPrompt(context)
+                        app.vela.ui.LockScreenNav.unlockThen(rootContext) {
+                            navController.navigate(app.vela.ui.settings.SettingsSection.HUB.route) { launchSingleTop = true }
+                            navController.navigate(app.vela.ui.settings.SettingsSection.ANDROID_AUTO.route)
+                        }
+                    },
+                    onDismiss = { Onboarding.dismissCarPrompt(context) },
                 )
             }
         }
