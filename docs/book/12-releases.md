@@ -7,6 +7,9 @@ and Update and a fold that shows what changed. Update downloads the file, then A
 dialog takes over. The first launch of the new build shows its release notes once, in a "What's
 new" dialog.
 
+This fork's own build has none of this: Vela's releases carry another package name and would
+install as a second app (SPEC 15, In-app updater).
+
 Settings > About has a Check for updates on launch switch (on by default), the Update channel
 choice (Stable, Nightly or Canary), a Check for updates button, a row that reopens What's new, a
 switch that turns that dialog off, and a line saying which app Android recorded as the installer.

@@ -300,18 +300,26 @@ private fun HubRow(
 }
 
 /** The search index without the pages that are not offered ([SettingsSection.offered]), nor the
- *  "Include places opening soon" row while the `openSoon` dial hides it. */
+ *  "Include places opening soon" row while the `openSoon` dial hides it, nor the update rows of a
+ *  build that does not update itself. */
 internal fun settingsSearchIndex(
     carReadiness: Boolean,
     openSoon: Boolean = app.vela.ui.OpenNowDefault.soonOffered(),
 ): List<Pair<Int, SettingsSection>> =
     SEARCH_INDEX.filter {
-        (carReadiness || it.first !in CAR_READINESS_ROWS) && (openSoon || it.first != R.string.settings_open_soon)
+        (carReadiness || it.first !in CAR_READINESS_ROWS) && (openSoon || it.first != R.string.settings_open_soon) &&
+            (app.vela.update.SelfUpdater.offered || it.first !in UPDATE_ROWS)
     }
 
 /** Rows of the Android Auto page's readiness check, found only with its switch on
  *  (`CarReadiness.enabled`, SPEC 10.6). The page's settings are found either way. */
 private val CAR_READINESS_ROWS = setOf(R.string.car_check_unknown_title)
+
+/** Settings > About rows a build that does not update itself leaves out ([app.vela.update.SelfUpdater.offered]). */
+private val UPDATE_ROWS = setOf(
+    R.string.whatsnew_show_after_updates, R.string.settings_update_auto,
+    R.string.settings_update_channel, R.string.settings_update_check_now,
+)
 
 /**
  * The settings-search index: every user-facing row label, mapped to the spoke that hosts it.

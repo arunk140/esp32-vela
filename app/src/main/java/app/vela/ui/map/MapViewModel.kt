@@ -2076,6 +2076,7 @@ class MapViewModel @Inject constructor(
      *  NB called from init{}, which runs BEFORE the later-declared `settingsPrefs` field
      *  initializer — resolve the prefs locally or this NPEs on launch (it did). */
     private fun maybeCheckForUpdate() {
+        if (!app.vela.update.SelfUpdater.offered) return
         val prefs = appContext.getSharedPreferences("vela_settings", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("self_update_check", true)) return
         val now = System.currentTimeMillis()

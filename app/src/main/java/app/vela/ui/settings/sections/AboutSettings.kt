@@ -191,6 +191,7 @@ Onboarding.openDonate(context)
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
         )
         GroupDivider()
+        if (app.vela.update.SelfUpdater.offered) {
         // The release notes of this build, on demand (they also show once after an update).
         Text(
             stringResource(R.string.settings_whatsnew),
@@ -294,6 +295,7 @@ Onboarding.openDonate(context)
         updateStatus?.let { Hint(it) }
         Spacer(Modifier.height(10.dp))
         GroupDivider()
+        }
         KeepUpdatingRow()
         }
         // Breathing room under the last control so the button doesn't sit right on the

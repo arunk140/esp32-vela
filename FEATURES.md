@@ -652,6 +652,8 @@ What Vela Maps does today, one line per feature. How each one works is in [SPEC.
 
 - Vela needs no Google Play services. Location comes from the phone's own GPS.
 - Install from Vela's F-Droid repository, with Obtainium, or from the APK.
+- This fork does not check for updates: install a new APK from its releases page. An `app.vela`
+  build has the updater the next lines describe.
 - The app checks for a release about once a day. "Check for updates on launch" turns that off.
 - "Update channel" is Stable (weekly), Nightly (daily) or Canary (development builds). On Canary
   a newer nightly is offered only once it has everything the canary build has.

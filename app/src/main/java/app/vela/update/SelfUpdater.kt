@@ -54,6 +54,11 @@ class SelfUpdater @Inject constructor(
         .build()
 
     companion object {
+        /** Whether this build updates itself. Vela's releases are `app.vela`: under this fork's own
+         *  package they would install as a second app, so nothing is checked or offered there and
+         *  Settings > About leaves out the update and What's new rows. */
+        val offered: Boolean = app.vela.BuildConfig.APPLICATION_ID.startsWith("app.vela")
+
         /** Releases fetched for the cumulative What's-new notes, newest first; one request each. */
         const val HISTORY_MAX_RELEASES = 8
 
@@ -71,6 +76,7 @@ class SelfUpdater @Inject constructor(
      *  too (the check is best-effort; a launch must never block or complain about it).
      *  [UpdateCheck] decides which release each channel offers. */
     suspend fun check(installedVersionCode: Int, channel: String = CHANNEL_STABLE): UpdateInfo? = withContext(Dispatchers.IO) {
+        if (!offered) return@withContext null
         val currentVersionCode = legacyCode(installedVersionCode)
         var requests = 0; var bytes = 0L
         val started = System.currentTimeMillis()

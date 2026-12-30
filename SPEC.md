@@ -13924,6 +13924,11 @@ carries `<prefix>-arm64.apk`, `-armv7.apk`, `-x86.apk`, `-x86_64.apk` and `<pref
 
 #### In-app updater
 
+- This fork's package (`com.arunk140.vela`) does not update itself (`SelfUpdater.offered`): Vela's
+  releases are `app.vela` and would install as a second app. There is no launch check, no update
+  card and no What's new request, and Settings > About and the settings search leave those rows
+  out. A new version is an APK from this fork's releases. The rest of this section is for an
+  `app.vela` build.
 - `SelfUpdater` compares on the scale `2000 + run`. `legacyCode` divides a code of 20000 or
   more by ten.
 - `update/UpdateCheck` picks, with GitHub behind a function so tests stand in for it. Links:
