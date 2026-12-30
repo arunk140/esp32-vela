@@ -124,8 +124,13 @@ already answered.
 
 #### The autocomplete
 
-The request carries the text, the viewport center and the viewport height as the bias window,
-clamped to 2 to 500 km. `SUGGEST_SPAN_M` (20 km) is the window before the map has a viewport,
+The request carries the text, a point and a window height, clamped to 2 to 500 km. The point is
+you while you are within 50 km of what the map shows (`SuggestFrom`), since the map stays where the
+last place you opened left it, and a chain's branches are listed around the point. It is the middle
+of the map when that is farther off, or when you dragged the map there yourself in the last 10
+minutes and are not on it. The height is 6 km around you (`suggestAroundKm`),
+or the view's when you are in it and it is less: over a taller window Google lists a chain's better
+known branches ahead of nearer ones. The switch is `suggestFromYou`. `SUGGEST_SPAN_M` (20 km) is the window before the map has a viewport,
 and a typed address gets at least `ADDRESS_SEARCH_SPAN_M` (40 km). The search endpoint ranks by
 prominence over the whole window, which answers a bare house number with a ZIP code in another
 state. The autocomplete lists nearby houses with that number, mixed with the same number on
@@ -136,14 +141,19 @@ The window is not the only bias. When it holds fewer branches of a chain than th
 rows Google lists, Google fills the rest from around the phone's internet address, ahead of the
 nearest branch. Behind a VPN or a far carrier gateway, "olive garden" typed in Davis, which has
 none, came back with that far area's branches before Sacramento's. Every place row carries its
-location, so `SuggestNearFirst` puts a chain's rows within `suggestNearKm` (80 km) of the view, or
-one window height when that is more, ahead of its far ones. A chain is a name two or more rows
-carry, with the rows that only add describing words ("Starbucks Coffee Company" beside
-"Starbucks"). Its rows trade places among the slots they already hold, and Google's order stays
-within the near and within the far. Rows of other names do not move, so "san francisco" typed
+location, so `SuggestNearFirst` puts a chain's rows within `suggestNearKm` (80 km) of the point, or
+one window height when that is more, ahead of its far ones, the nearest first. Google's own order is
+not by distance: "starbucks" from midtown Sacramento listed branches at 22, 19, 1.5 and 0.8 km. A
+chain is a name two or more rows carry, with the rows that only add describing words ("Starbucks
+Coffee Company" beside "Starbucks") and a row that is the typed name itself ("Bank of America"
+beside two "Bank of America Financial Center"), or a branch named for its town ("McDonalds South
+Davis"). Its rows trade places among the slots they already
+hold. The far ones keep Google's order, rows within 300 m of each other are one site and keep it
+too, and a town of that name stays in its slot. Rows of other names do not move, so "san francisco" typed
 from Davis keeps the city ahead of a nearer business with those words in its name. When the query
 names its place ("starbucks near davis", an address, or "starbucks davis" whose rows are in
-Davis) Google's order stands. The switch is `suggestNearFirst`.
+Davis) Google's order stands. The switches are `suggestNearFirst` for the whole rule and
+`suggestNearest` for the order by distance.
 
 A suggestion with a location is a place row. One without is a query row ("Starbucks", "cvs
 pharmacy hours"), and tapping it runs that text as a search. So is a row Google marks as a
@@ -266,8 +276,10 @@ Online, one search is up to four requests:
   pizza", "san francisco soup company") is never looked at. The town is then looked up as its
   results' addresses write it ("San Francisco, CA"), and the search runs over it as for "near",
   unless a result in it is within 5 km of you, which means you are in that town already. The Open
-  now chip's reworded search and "More results" still ask around the view. The switch is
-  `trailingTown`; the thresholds are dials (SPEC 11.5).
+  now chip's reworded search and "More results" still ask around the view. When Google answers a
+  chain and a far town with the branches near you alone, the autocomplete is asked for the same
+  words, and its branch at an address in that town is the evidence (`trailingTownSuggest`). The
+  switch is `trailingTown`; the thresholds are dials (SPEC 11.5).
 
 Google corrects most misspellings itself ("starbuks" comes back as Starbucks). Some come back
 with no place and only the corrected query at `root[0][0]` ("nepture oyster" read as "neptune
@@ -279,6 +291,12 @@ more results' categories than names ("pizza", "thai food"); a chain is page one 
 results of one name ("starbucks"). Anything else is a name, which keeps Google's order with the
 nearby pass after Google's pages: "cafe de flore" from central Paris lists Café de Flore first,
 then the nearer Flor de cafe, as Google's site does.
+
+Google pads a chain's list with other places of its kind: "starbucks" from Davis held a café 0.2 km
+away, nearer than any Starbucks. `BrandFirst` puts the chain's own branches first, then the rest,
+each nearest first, so the top row is the chain. It counts for more than the look of the list, since
+"navigate to starbucks" takes the first row. A name a letter off ("starbuks") or with words after it
+("starbucks open now") is read as the one three or more results share. The switch is `brandFirst`.
 
 Two steps follow with no request:
 
@@ -429,6 +447,13 @@ least window an address is searched over, so zooming in to one building does not
 on-device geocoder adds up to three hits ahead of those, unless a result within 120 m already is
 the address. An on-device estimate (an interpolated position, a neighbor house or a point on the
 street) is dropped whenever any other result is the address.
+
+A street and a number with no street word ("Nehruova 51", "Graben 21") could be a name as easily as
+an address, and most addresses in Serbia, Croatia and Slovenia are written that way. The results
+settle it (`HouseByName`). When one of them is a business with those words in its name ("Motel 6",
+"Pier 39"), the text is a name and nothing changes. Otherwise the autocomplete is asked, and up to
+three houses of that name within 300 km lead the list, nearest first. Serbian matches in either
+alphabet: "Кнеза Милоша 12" is the row Google titles "Kneza Miloša 12".
 
 Rows that are the address come first, ordered by how well they agree with the whole typed street
 (`AddressQuery.score` counts the direction and the street type), then by distance. The list is:

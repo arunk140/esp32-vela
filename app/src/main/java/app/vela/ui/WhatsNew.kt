@@ -59,6 +59,9 @@ object WhatsNew {
             return
         }
         if (seen == current) return
+        // This fork's versions have no release in Vela's repositories: asking for their notes would
+        // fail at every launch and hold the Android Auto card back each time.
+        if (!context.packageName.startsWith("app.vela")) { p.edit().putString(KEY, current).apply(); return }
         if (!Onboarding.welcomeDone.value || !enabled.value) { p.edit().putString(KEY, current).apply(); return }
         Onboarding.promptThisLaunch = true // the Android Auto card waits for another launch
         show(context, force = false)

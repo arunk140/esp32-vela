@@ -1660,9 +1660,9 @@ class MapViewModel @Inject constructor(
         }
         suggestJob = viewModelScope.launch {
             delay(SuggestDials.debounceMs()) // only fire once typing pauses (dial `suggestDebounceMs`)
-            val near = plausibleBias(mapCenter) ?: plausibleBias(_state.value.myLocation) // suggestions near the viewport, like search
-            val vp0 = viewport
-            val spanM0 = vp0?.let { LatLng(it[0], it[1]).distanceTo(LatLng(it[2], it[1])) }
+            val from = suggestWindow() // around the user, or a view dragged to by hand
+            val near = from.at
+            val spanM0 = from.spanM
             // ADDRESS queries ("123 main st") get a parallel Photon (OSM) lookup: it honors the
             // location bias properly, which is where Google's keyless suggest falls down. The two
             // fetches race concurrently; Photon's nearby addresses lead, Google's places follow.
@@ -2583,7 +2583,7 @@ class MapViewModel @Inject constructor(
         if (t.length < 4 || app.vela.core.data.OfflineAddressStore.looksLikeAddress(term)) return emptyList()
         fun starts(p: Place) = app.vela.core.util.PlaceNames.normalized(p.name).startsWith(t)
         if (far.any(::starts)) return emptyList()
-        val home = runCatching { dataSource.suggest(term, me, 20_000.0) }.getOrNull()?.places.orEmpty()
+        val home = runCatching { dataSource.suggest(term, me, SuggestDials.aroundM()) }.getOrNull()?.places.orEmpty()
         return home.filter(::starts).take(3)
     }
 
@@ -2892,10 +2892,29 @@ class MapViewModel @Inject constructor(
     private fun shownFromYou(st: MapUiState, places: List<Place>): List<Place> =
         app.vela.core.search.ShownDistance.of(places, app.vela.core.search.ShownDistance.from(st.myLocation, st.myLocationStale))
 
+    /** Where the bare map was last dragged to, and when ([SuggestFrom.byHand]). */
+    private var draggedTo: LatLng? = null
+    private var draggedAtMs = 0L
+
+    /** The point and window the suggestions are asked for ([SuggestFrom]). */
+    private fun suggestWindow(): SuggestFrom.Window {
+        val vp = viewport
+        val span = vp?.let { LatLng(it[0], it[1]).distanceTo(LatLng(it[2], it[1])) }
+        val view = plausibleBias(mapCenter)
+        val you = plausibleBias(_state.value.myLocation)
+        val inView = vp != null && you != null && you.lat in vp[0]..vp[2] && you.lng in vp[1]..vp[3]
+        val byHand = SuggestFrom.byHand(view, span, draggedTo, android.os.SystemClock.elapsedRealtime() - draggedAtMs, SuggestDials.dragMs())
+        return SuggestFrom.window(view, span, you, inView, byHand, SuggestDials.fromYou(), SuggestDials.aroundM())
+    }
+
     /** Map settled after a user pan: offer "Search this area" while results show. */
     fun onCameraIdle(center: LatLng) {
         mapCenter = center
         idleTarget = center
+        if (_state.value.selected == null && _state.value.results.isEmpty()) {
+            draggedTo = center
+            draggedAtMs = android.os.SystemClock.elapsedRealtime()
+        }
         maybeOfferRouting()
         if (_state.value.results.isNotEmpty() && _state.value.selected == null) {
             _state.update { it.copy(showSearchThisArea = true) }
@@ -3435,14 +3454,22 @@ class MapViewModel @Inject constructor(
                 // "Carries" is a whole-word test on the number AND the street (AddressQuery): the
                 // old substring test found the digits in a ZIP code or a neighbor's number, took
                 // a list of nearby businesses for the address, and never asked (issue #638).
-                fun carries(p: Place) = app.vela.core.util.AddressQuery.matches(q, p.name, p.address)
+                // "Nehruova 51": a street and a number with no street word, once no business is called that.
+                val byName = !isAddress && !refused && google != null && SuggestDials.houseByName() && app.vela.core.search.HouseByName.asked(q, res.places)
+                fun carries(p: Place) = if (byName) app.vela.core.search.HouseByName.matches(q, p.name, p.address)
+                    else app.vela.core.util.AddressQuery.matches(q, p.name, p.address)
                 lastAddressQuery = q
+                // A town after the comma is Google's to place, however far off: its order stands.
+                val houseNear = near.takeUnless { byName && ',' in q }
                 // Asked whenever no result is the address NEAR the view: a match in another state
                 // does not count, or the nearby one would never be looked up.
-                val geocoded = if (!refused && isAddress && res.places.none { carries(it) && (near == null || it.location.distanceTo(near) < ADDRESS_SEARCH_SPAN_M) }) {
-                    runCatching { dataSource.suggest(q, near, spanM).places.filter(::carries).take(3) }.getOrDefault(emptyList())
+                val hereM = if (byName) app.vela.core.search.HouseByName.NEAR_M else ADDRESS_SEARCH_SPAN_M
+                val geocoded = if (!refused && (isAddress || byName) && res.places.none { carries(it) && (near == null || it.location.distanceTo(near) < hereM) }) {
+                    runCatching { dataSource.suggest(q, near, maxOf(spanM ?: 0.0, ADDRESS_SEARCH_SPAN_M)).places }.getOrDefault(emptyList())
+                        .let { if (byName) app.vela.core.search.HouseByName.pick(q, it, res.places, near) else it.filter(::carries) }.take(3)
+                        .map { g -> g.copy(distanceMeters = near?.distanceTo(g.location)) }
                 } else emptyList()
-                if (isAddress) android.util.Log.i("VelaSearch", "address query: ${res.places.count(::carries)} of ${res.places.size} result(s) are it, geocoder added ${geocoded.size}")
+                if (isAddress || byName) android.util.Log.i("VelaSearch", "address query: ${res.places.count(::carries)} of ${res.places.size} result(s) are it, geocoder added ${geocoded.size}")
                 // A NAME TYPED WHILE LOOKING FAR AWAY (user 2026-09-22: a local restaurant's name
                 // typed with the map over another country opened a fuzzy match over there). When
                 // the view is more than RANK_NEAR_M from you and nothing in it carries the typed
@@ -3511,7 +3538,7 @@ class MapViewModel @Inject constructor(
                     val shownPlaces = app.vela.core.search.AreaNarrow.inView(res.places, viewBox)
                     val shownExtra = if (viewBox == null) ambientExtra else app.vela.core.search.AreaNarrow.inView(ambientExtra, viewBox).takeIf { shownPlaces.size < res.places.size || it.size < ambientExtra.size } ?: ambientExtra
                     if (viewBox != null) android.util.Log.i("VelaSearch", "this area: ${shownPlaces.size} of ${res.places.size} result(s) are in the view")
-                    val google = addressFirst(geocoded, shownPlaces, near, ::carries)
+                    val google = addressFirst(geocoded, shownPlaces, houseNear, ::carries)
                     val listed = localAddrs + google + shownExtra + (if (viewBox == null) unlocatedShown else emptyList())
                     // "Include places opening soon": Google's open now answer joins when too few pass,
                     // inside the view this search was narrowed to, ranked as this answer was.
@@ -3546,7 +3573,7 @@ class MapViewModel @Inject constructor(
                     // "Navigate to X": the top hit is the destination, straight into the chooser.
                     if (openDirectionsOnResult) {
                         openDirectionsOnResult = false
-                        (localAddrs + addressFirst(geocoded, res.places, near, ::carries)).firstOrNull()?.let { top -> selectPlace(top); routeToSelected() }
+                        (localAddrs + addressFirst(geocoded, res.places, houseNear, ::carries)).firstOrNull()?.let { top -> selectPlace(top); routeToSelected() }
                     } else landmarkTop?.let { top ->
                         val s = _state.value
                         // A city, a state or a country is framed whole, as Google flies to it (OpenFarName.frame).

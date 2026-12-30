@@ -284,7 +284,11 @@ class GoogleMapsDataSource @Inject constructor(
      * Null keeps the search as asked.
      */
     private suspend fun trailingTown(query: String, page: List<Place>, near: LatLng?, spanMeters: Double?, rankFrom: LatLng?, cal: app.vela.core.config.Calibration, lang: String?): Town? {
-        val split = app.vela.core.search.TrailingTown.split(query, page, cal) ?: return null
+        val rows = page.takeIf { app.vela.core.search.TrailingTown.split(query, it, cal) != null }
+            ?: if (app.vela.core.search.TrailingTown.suggest(cal) && app.vela.core.search.TrailingTown.mayFollowChain(query, page, cal)) {
+                runCatching { suggest(query, near, spanMeters, lang) }.getOrNull()?.places.orEmpty()
+            } else emptyList()
+        val split = app.vela.core.search.TrailingTown.split(query, rows, cal) ?: return null
         val anchor = rankFrom ?: near ?: DEFAULT_VIEWPORT
         val hereM = app.vela.core.search.TrailingTown.hereKm(cal) * 1000.0
         if (split.hits.any { it.location.distanceTo(anchor) <= hereM }) return null
@@ -380,7 +384,10 @@ class GoogleMapsDataSource @Inject constructor(
             }
         } else emptyList()
         // The nearby page leads a kind of place; after a name, its rows follow Google's pages.
-        val places = (if (byName) first + more + nearby else nearby + first + more).distinctBy(::placeKey)
+        val listed = (if (byName) first + more + nearby else nearby + first + more).distinctBy(::placeKey)
+        // Google pads a chain's list with other places of its kind, and by distance the café next
+        // door led "starbucks" (BrandFirst).
+        val places = if (byName) listed else app.vela.core.search.BrandFirst.order(what, listed, cal)
         // A misspelled name ("nepture oyster") can come back with no place and the query as Google
         // read it ("neptune oyster"), which Google's site then searches. Once, with the same window.
         corrected?.takeIf { places.isEmpty() && first.isEmpty() && unlocated.isEmpty() }?.let { fixed ->
@@ -1059,7 +1066,7 @@ class GoogleMapsDataSource @Inject constructor(
         if (mode != TravelMode.DRIVE || app.vela.core.data.OpenServiceDials.openRouterOff()) return@io emptyList()
         val budget = RouteBudget.of(timeoutMs)
         val raw = RouteGeometry.route(
-            http, origin, destination, mode, tries = 1, departBearingDeg = departBearingDeg,
+            http, origin, app.vela.core.data.DestinationPlaces.driveEnd(destination) ?: destination, mode, tries = 1, departBearingDeg = departBearingDeg,
             callTimeoutMs = timeoutMs, budget = budget,
         )
         val tookMs = budget.elapsedMs()
@@ -1199,13 +1206,16 @@ class GoogleMapsDataSource @Inject constructor(
         val turnsNow: (Route) -> Boolean = { r ->
             departBearingDeg != null && (RouteGeometry.startsAgainst(r.polyline, departBearingDeg) || RouteGeometry.startsBehind(r.polyline, departBearingDeg))
         }
+        // On a drive to a place, the open router and the phone's are asked for the point Google's
+        // route ends at (the terminal's curb, the store's door), not for the pin.
+        val openEnd = app.vela.core.data.DestinationPlaces.driveEnd(destination) ?: destination
         val judged = departBearingDeg != null || behind.size >= 2
         if (waypoints.isNotEmpty()) {
             return@io coroutineScope {
                 val phoneFirst = (urgent || deadLink) && routeEngine.isReady(mode) && routeEngine.covers(origin, destination, mode)
                 val viaCall = {
                     if (app.vela.core.data.OpenServiceDials.openRouterOff()) emptyList() else RouteGeometry.routeVia(
-                        http, listOf(origin) + waypoints + destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg,
+                        http, listOf(origin) + waypoints + openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg,
                         tries = tries, callTimeoutMs = osrmTryMs, budget = osrmBudget, onFailure = onOsrmFail,
                     )
                 }
@@ -1222,7 +1232,7 @@ class GoogleMapsDataSource @Inject constructor(
                 // PHONE FIRST for a trip with stops: the legs chained on the downloaded region.
                 val phoneD = if (phoneFirst) {
                     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).async {
-                        runCatching { chainOnDevice(listOf(origin) + waypoints + destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = PHONE_FIRST_ONLINE_WAIT_MS + PHONE_FIRST_ONDEVICE_WAIT_MS) }.getOrNull()
+                        runCatching { chainOnDevice(listOf(origin) + waypoints + openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = PHONE_FIRST_ONLINE_WAIT_MS + PHONE_FIRST_ONDEVICE_WAIT_MS) }.getOrNull()
                     }
                 } else null
                 val via = if (phoneD == null) viaD.await().firstOrNull() else {
@@ -1259,7 +1269,7 @@ class GoogleMapsDataSource @Inject constructor(
                     val fb = RerouteFallback.pick(
                         gD,
                         onDevice = if (routeEngine.isReady(mode)) {
-                            { listOfNotNull(chainOnDevice(listOf(origin) + waypoints + destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = budget.remainingMs())) }
+                            { listOfNotNull(chainOnDevice(listOf(origin) + waypoints + openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = budget.remainingMs())) }
                         } else null,
                         budgetMs = budget.remainingMs() ?: 0L,
                     )
@@ -1287,7 +1297,7 @@ class GoogleMapsDataSource @Inject constructor(
                 // single-destination path's offline fallback; only then fall to Google's DIRECT route
                 // (which reaches the destination but loses the stops).
                 val onDevice = if (via == null && routeEngine.isReady(mode))
-                    chainOnDevice(listOf(origin) + waypoints + destination, mode, avoidTolls, avoidHighways, avoidFerries) else null
+                    chainOnDevice(listOf(origin) + waypoints + openEnd, mode, avoidTolls, avoidHighways, avoidFerries) else null
                 // Google is awaited only on the branches that read it (the on-device fallback with no
                 // open route never waited for it, and still does not).
                 val g: Route? = if (via != null || onDevice == null) googleOrGrace().firstOrNull() else null
@@ -1342,7 +1352,7 @@ class GoogleMapsDataSource @Inject constructor(
                                     http, all, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg,
                                     strictVias = true, looseVias = loose, tries = tries, callTimeoutMs = osrmTryMs, budget = budget,
                                 ).firstOrNull()?.copy(source = RouteSource.OSRM_VIA_SNAP)?.takeIf { r ->
-                                    r.polyline.lastOrNull()?.let { it.distanceTo(destination) <= SNAP_REACH_M } == true &&
+                                    app.vela.core.data.DestinationPlaces.reaches(r.polyline.lastOrNull(), gStops.polyline, destination, SNAP_REACH_M) &&
                                         r.distanceMeters <= gStops.distanceMeters * SNAP_LENGTH_SLACK + SNAP_LENGTH_SLACK_M &&
                                         !spurWithTurn(r, gStops.polyline)
                                 }
@@ -1399,7 +1409,7 @@ class GoogleMapsDataSource @Inject constructor(
                 // offered is the open router's own and it cuts through a track, the other
                 // service's car route through the same points takes its place.
                 if (mode == TravelMode.DRIVE && via != null && result.firstOrNull()?.polyline === via.polyline) {
-                    offTrackRoute(via, listOf(origin) + waypoints + destination, avoidTolls, avoidHighways, avoidFerries, urgent, departBearingDeg)?.let { other ->
+                    offTrackRoute(via, listOf(origin) + waypoints + openEnd, avoidTolls, avoidHighways, avoidFerries, urgent, departBearingDeg)?.let { other ->
                         val timed = applyTraffic(other, g, freeFlowCal = speedCal(other, g), withSpans = false).copy(standIn = result.firstOrNull()?.standIn == true)
                         result = listOf(if (avoidWantedHere && !honoredByGoogle) timed.copy(avoidNotHonored = true) else timed)
                     }
@@ -1446,7 +1456,7 @@ class GoogleMapsDataSource @Inject constructor(
             // live-traffic source. Fetch both in parallel so the traffic round-trip is free.
             val openCall = {
                 if (app.vela.core.data.OpenServiceDials.openRouterOff()) emptyList() else RouteGeometry.route(
-                    http, origin, destination, mode, avoidTolls, avoidHighways, avoidFerries, tries, departBearingDeg,
+                    http, origin, openEnd, mode, avoidTolls, avoidHighways, avoidFerries, tries, departBearingDeg,
                     callTimeoutMs = osrmTryMs, budget = osrmBudget, onFailure = onOsrmFail,
                 )
             }
@@ -1474,7 +1484,7 @@ class GoogleMapsDataSource @Inject constructor(
             val phoneD = if (phoneFirst) {
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).async {
                     runCatching {
-                        routeEngine.route(origin, destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = PHONE_FIRST_ONLINE_WAIT_MS + PHONE_FIRST_ONDEVICE_WAIT_MS)
+                        routeEngine.route(origin, openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = PHONE_FIRST_ONLINE_WAIT_MS + PHONE_FIRST_ONDEVICE_WAIT_MS)
                             .map { it.copy(offline = true) }
                     }.getOrDefault(emptyList())
                 }
@@ -1528,7 +1538,7 @@ class GoogleMapsDataSource @Inject constructor(
                     googleD,
                     onDevice = if (routeEngine.isReady(mode)) {
                         {
-                            routeEngine.route(origin, destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = budget.remainingMs())
+                            routeEngine.route(origin, openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = budget.remainingMs())
                                 .map { it.copy(offline = true) }
                         }
                     } else null,
@@ -1646,7 +1656,7 @@ class GoogleMapsDataSource @Inject constructor(
                 // not-honored below) and the orphaned compute finishes and is discarded.
                 val avoidWait = budget.remainingMs()?.let { minOf(it, AVOID_ONDEVICE_TIMEOUT_MS) } ?: AVOID_ONDEVICE_TIMEOUT_MS
                 val avoidD = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).async {
-                    runCatching { routeEngine.route(origin, destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = avoidWait).map { it.copy(offline = true) } }.getOrDefault(emptyList())
+                    runCatching { routeEngine.route(origin, openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = avoidWait).map { it.copy(offline = true) } }.getOrDefault(emptyList())
                 }
                 val avoidRoutes = kotlinx.coroutines.withTimeoutOrNull(avoidWait) { avoidD.await() } ?: emptyList()
                 if (avoidRoutes.isNotEmpty()) {
@@ -1663,7 +1673,7 @@ class GoogleMapsDataSource @Inject constructor(
                 val wait = budget.remainingMs()?.let { minOf(it, AVOID_ONDEVICE_TIMEOUT_MS) } ?: AVOID_ONDEVICE_TIMEOUT_MS
                 val other = if (wait <= 0) null else withContext(Dispatchers.IO) {
                     runCatching {
-                        app.vela.core.data.ValhallaRouter.driveRouteAvoiding(http, listOf(origin, destination), avoidTolls, avoidHighways, avoidFerries, timeoutMs = wait, headingDeg = departBearingDeg)
+                        app.vela.core.data.ValhallaRouter.driveRouteAvoiding(http, listOf(origin, openEnd), avoidTolls, avoidHighways, avoidFerries, timeoutMs = wait, headingDeg = departBearingDeg)
                     }.getOrNull()
                 }
                 val note = "DRIVE avoid, no google: valhalla ${if (other != null) "kept off, ${other.maneuvers.size} steps" else "no route that keeps off"}"
@@ -1756,7 +1766,7 @@ class GoogleMapsDataSource @Inject constructor(
             // by the way round (TurnBans) that is longer than Google's and loops where Google's does not.
             val gRef = if (hybrid != null) gHyb else gTop
             val viaReaches = viaRoute != null && gRef != null &&
-                viaRoute.polyline.lastOrNull()?.let { it.distanceTo(destination) <= SNAP_REACH_M } == true &&
+                app.vela.core.data.DestinationPlaces.reaches(viaRoute.polyline.lastOrNull(), gRef.polyline, destination, SNAP_REACH_M) &&
                 viaRoute.distanceMeters <= gRef.distanceMeters * SNAP_LENGTH_SLACK + SNAP_LENGTH_SLACK_M
             // The "appendix": a stretch that travels without progressing along Google's line,
             // then comes back. Refused only when a TURN or U-TURN sits on it - a loop ramp that
@@ -1770,7 +1780,7 @@ class GoogleMapsDataSource @Inject constructor(
             // obf region file, if one covers this area. No traffic offline, but complete named turns.
             // (Planning only: a bounded fetch with an empty open router returned above.)
             val onDevice = if (open.isEmpty() && trafficRoute == null && routeEngine.isReady(mode))
-                routeEngine.route(origin, destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg).map { it.copy(offline = true) } else emptyList()
+                routeEngine.route(origin, openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg).map { it.copy(offline = true) } else emptyList()
             // Lead with Google's jam-avoiding path (option 3) only when it EARNS it: its live in-traffic
             // ETA is within a small margin of OSRM's FREE-FLOW best, so even Google's detour is time-
             // competitive → the jam is real. The old code led with the snap on ANY >700 m divergence, so a
@@ -1926,7 +1936,7 @@ class GoogleMapsDataSource @Inject constructor(
             val onOpenLine = fetched.firstOrNull { it.polyline === openLine }
             val offTrack = if (trackM >= THROUGH_TRACK_MIN_M && onOpenLine != null) withContext(Dispatchers.IO) {
                 app.vela.core.data.ValhallaRouter.driveRoute(
-                    http, listOf(origin, destination), avoidTolls, avoidHighways, avoidFerries, timeoutMs = if (urgent) OFF_TRACK_WAIT_URGENT_MS else OFF_TRACK_WAIT_MS,
+                    http, listOf(origin, openEnd), avoidTolls, avoidHighways, avoidFerries, timeoutMs = if (urgent) OFF_TRACK_WAIT_URGENT_MS else OFF_TRACK_WAIT_MS,
                     headingDeg = departBearingDeg,
                 )
             }?.takeIf { it.distanceMeters <= onOpenLine.distanceMeters * OFF_TRACK_MAX_RATIO + OFF_TRACK_MAX_EXTRA_M } else null
@@ -2442,7 +2452,9 @@ class GoogleMapsDataSource @Inject constructor(
         departBearingDeg: Double?,
     ): List<Route>? = io {
         val mode = TravelMode.DRIVE
-        val points = listOf(origin) + waypoints + destination
+        // The open routers are asked for the point Google's route ends at, as in the driving chain.
+        val openEnd = app.vela.core.data.DestinationPlaces.driveEnd(destination) ?: destination
+        val points = listOf(origin) + waypoints + openEnd
         val scope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO)
         val googleD = scope.async {
             kotlinx.coroutines.withTimeoutOrNull(if (urgent) MOTORCYCLE_GOOGLE_URGENT_MS else MOTORCYCLE_GOOGLE_WAIT_MS) {
@@ -2459,7 +2471,7 @@ class GoogleMapsDataSource @Inject constructor(
         // Unstructured, so the deadline can walk away from the native search (it outlives a timeout).
         val onDeviceD = if (routeEngine.isReady(mode) && routeEngine.covers(origin, destination, mode)) scope.async {
             runCatching {
-                if (waypoints.isEmpty()) routeEngine.route(origin, destination, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = budget).map { it.copy(offline = true) }
+                if (waypoints.isEmpty()) routeEngine.route(origin, openEnd, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = budget).map { it.copy(offline = true) }
                 else listOfNotNull(chainOnDevice(points, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg, maxMs = budget)?.copy(offline = true))
             }.getOrDefault(emptyList())
         } else null
@@ -2790,7 +2802,7 @@ class GoogleMapsDataSource @Inject constructor(
                 http, vias, mode, avoidTolls, avoidHighways, avoidFerries, departBearingDeg = departBearingDeg, strictVias = true,
                 tries = if (urgent) 1 else RouteGeometry.OSRM_TRIES, callTimeoutMs = if (urgent) URGENT_OSRM_TIMEOUT_MS else null,
             ).firstOrNull()
-                ?.takeIf { it.polyline.lastOrNull()?.let { p -> p.distanceTo(destination) <= SNAP_REACH_M } == true }
+                ?.takeIf { app.vela.core.data.DestinationPlaces.reaches(it.polyline.lastOrNull(), route.polyline, destination, SNAP_REACH_M) }
                 ?.takeIf { it.distanceMeters <= route.distanceMeters * SNAP_LENGTH_SLACK + SNAP_LENGTH_SLACK_M }
                 ?.takeIf { !spurWithTurn(it, route.polyline) }
                 ?: return null
@@ -2831,7 +2843,7 @@ class GoogleMapsDataSource @Inject constructor(
         val kept = synchronized(altBases) { altBases[lineKey(g.polyline)] }
         val open = kept?.open?.takeIf { it.isNotEmpty() } ?: runCatching {
             if (app.vela.core.data.OpenServiceDials.openRouterOff()) emptyList() else RouteGeometry.route(
-                http, origin, destination, TravelMode.DRIVE, avoidTolls, avoidHighways, avoidFerries,
+                http, origin, app.vela.core.data.DestinationPlaces.routeEnd(g.polyline, destination), TravelMode.DRIVE, avoidTolls, avoidHighways, avoidFerries,
                 tries = if (urgent) 1 else RouteGeometry.OSRM_TRIES, departBearingDeg = departBearingDeg,
                 callTimeoutMs = if (urgent) URGENT_OSRM_TIMEOUT_MS else null,
             )

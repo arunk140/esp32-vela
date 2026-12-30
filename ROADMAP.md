@@ -427,9 +427,20 @@ Each says what a check would look at. Take one off the list when it has been see
   (SPEC 4.6, dials `healSameRoads`, `startRecheck`): unit tests. Not yet seen on a drive: leave a
   lot by another exit than the route's and look for the right first turn within half a minute, with
   no "Rerouting".
+- A drive to a place whose entrance is far from its pin, such as an airport, keeps Google's route
+  through re-checks and reroutes, and an open router's stand-in ends at the same door (SPEC 3.4,
+  dial `placeEnd`): unit tests, and a mock drive to Sacramento's airport that missed its freeway
+  ramp. Not yet seen on a drive: drive to an airport, leave the route on purpose, and look for a
+  new route to the same entrance with Google's traffic on it.
+- A receiver that loses its grip at speed no longer carries the arrow off the road (SPEC 4.6, dial
+  `poorSpeedAcc`): unit tests and a study over 54 recorded drives. Not yet seen on a drive: pass
+  under a wide interchange and look for an arrow that stays on the road, with no "Rerouting".
 
 #### Steps and names
 
+- Past an on-ramp, the pill names the freeway and Google's keep on it says "Keep right to stay on
+  I 80" (SPEC 4.2, dial `seamRoad`): unit tests. Not yet heard on a drive: join a freeway where
+  Google says to keep to one side further on, and look for the road's name on the card.
 - A road that bends into a new name with no other road there, or eases onto one with nothing
   going on ahead, is not said as a turn (SPEC 4.2, dials `renameCurveOnly`, `renameSlightQuiet`):
   unit tests, the naming study on the stored Google lines (seven steps change, each a slight bend
@@ -742,6 +753,10 @@ Each says what a check would look at. Take one off the list when it has been see
 
 #### The drive's map
 
+- The full route view stays up through a reroute and a pause, and a paused drive can be panned (SPEC
+  3.7, 4.7; issue #1536): a mock drive in Munich on an emulator that missed its exit three times. Not
+  yet seen on a drive: turn the view on, leave the route on purpose, and look for the car, the new
+  route and the destination all in view.
 - The timed-prompt pills (SPEC 10.2, `TimedPromptButton`): the shade across Dismiss or Switch.
   Seen on the heads-up card, a forced faster-route offer and a forced stop offer on an Android 14
   emulator, light and dark, with the missing-voice card staying until answered. Check on a phone
@@ -909,9 +924,14 @@ Each says what a check would look at. Take one off the list when it has been see
 - A town typed last in a search, "starbucks san francisco" (SPEC 5.6, `TrailingTown`): checked by
   `SearchSpotCheckTest` only. On a phone, typed, spoken and from a recent, and from inside the
   named town, where the search stays around the user.
-- A chain's branches near the map ahead of the far ones Google adds to the suggestions (SPEC 5.6,
-  `SuggestNearFirst`): checked by `SearchSpotCheckTest` only. On a phone behind a VPN, and in the
-  car's search.
+- A chain's branches in the suggestions nearest first, ahead of the far ones Google adds (SPEC 5.6,
+  `SuggestNearFirst`, dials `suggestNearFirst` and `suggestNearest`): checked by
+  `SearchSpotCheckTest`. On a phone behind a VPN, and in the car's search.
+- A house typed as a street and a number with no street word (SPEC 5.6, `HouseByName`): real addresses
+  in Serbia, Croatia, Slovenia and Austria, typed by someone there (issue #1210).
+- A far town after a chain's name read from the autocomplete (SPEC 5.6, `trailingTownSuggest`).
+- A chain's own branches first in its results (SPEC 5.6, `BrandFirst`, dial `brandFirst`): "navigate to
+  starbucks" by voice beside another coffee shop, on the phone and in the car.
 - A name search without Google asking Photon beside Vela's own places, Photon's first hit and its
   hits named as typed leading the list (#1151, SPEC 5.6, Without Google, dial `openNameLead`), and
   a far city named as typed opening on its own, framed whole (`OpenFarName`, dials
