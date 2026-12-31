@@ -546,6 +546,8 @@ class NavigationService : Service() {
          *  start not allowed, OEM restriction) is swallowed — foreground nav, driven
          *  by the ViewModel, does not depend on it. */
         fun start(context: Context) {
+            // Re-establish an enabled watch link even if Android stopped it while idle.
+            app.vela.device.watch.WatchService.start(context)
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, NavigationService::class.java))
             }.onFailure { Log.w(TAG, "could not start nav service", it) }

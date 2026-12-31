@@ -11,6 +11,133 @@ class WatchFramesTest {
     private fun hex(s: String) = WatchFrames.hex(s)
 
     @Test
+    fun wakeReturningToFaceRetriesEvenAfterTheFirstPoll() {
+        val launch = FigNav.Launch()
+        launch.navigation(1)
+        assertEquals(true, launch.due(0))
+        launch.accepted(150)
+        assertEquals(false, launch.ready(300, true))
+        assertEquals(false, launch.probeDue(999))
+        assertEquals(true, launch.probeDue(1000))
+        // The watch cuts off the end of the JSON console response.
+        launch.screen("""@OK info {"screen": "face", "page": 0, "notifications":""", 1200)
+        assertEquals(false, launch.ready(1200, true))
+        assertEquals(true, launch.due(1200))
+        assertEquals(true, launch.probeDue(2200))
+        launch.screen("""@OK info {"screen": "vela", "page": 0""", 2300)
+        assertEquals(false, launch.ready(2300, false))
+        assertEquals(true, launch.ready(2600, true))
+        assertEquals(false, launch.due(15000))
+    }
+
+    @Test
+    fun firstPollThenVerifiedScreenFinishesWithoutReopening() {
+        val launch = FigNav.Launch()
+        launch.begin()
+        launch.due(0)
+        assertEquals(false, launch.ready(200, true))
+        launch.probeDue(1000)
+        launch.screen("""@OK info {"screen":"vela"}""", 1100)
+        assertEquals(true, launch.ready(1100, false))
+        assertEquals(false, launch.pending)
+    }
+
+    @Test
+    fun noConsoleReplyNeedsMoreThanOnePoll() {
+        val launch = FigNav.Launch()
+        launch.begin()
+        launch.due(0)
+        assertEquals(false, launch.ready(100, true))
+        launch.probeDue(1000)
+        assertEquals(false, launch.ready(1100, true))
+        launch.probeDue(2000)
+        assertEquals(false, launch.ready(2050, false))
+        assertEquals(true, launch.ready(2100, true))
+    }
+
+    @Test
+    fun figOsLaunchesOncePerDrive() {
+        val launch = FigNav.Launch()
+        assertEquals(false, launch.due(0))
+        launch.navigation(1)
+        assertEquals(true, launch.due(100))
+        launch.confirm()
+        launch.navigation(1)
+        assertEquals(false, launch.due(4000))
+        // A direct replacement never emitted an idle state.
+        assertEquals(true, launch.navigation(2))
+        assertEquals(true, launch.due(4100))
+        launch.confirm()
+        assertEquals(false, launch.due(5000))
+        launch.navigation(null)
+        launch.navigation(3)
+        assertEquals(true, launch.due(6000))
+        assertEquals("open vela", FigNav.open.decodeToString())
+    }
+
+    @Test
+    fun figOsRetriesOnlyUntilTheAppRespondsOrTheBudgetExpires() {
+        val launch = FigNav.Launch()
+        launch.navigation(1)
+        assertEquals(true, launch.due(0))
+        launch.accepted(100)
+        assertEquals(false, launch.due(6000))
+        assertEquals(true, launch.due(6100))
+        assertEquals(false, launch.due(30000))
+        assertEquals(false, launch.pending)
+        launch.begin()
+        assertEquals(true, launch.due(31000))
+        launch.confirm()
+        assertEquals(false, launch.due(35000))
+        launch.navigation(2)
+        assertEquals(true, launch.due(36000))
+        launch.navigation(null)
+        assertEquals(false, launch.due(39000))
+    }
+
+    @Test
+    fun manualOpenSurvivesIdleAndRetriesAreBounded() {
+        val launch = FigNav.Launch()
+        launch.begin()
+        launch.navigation(null)
+        for (t in 0L..40000L step 100L) launch.due(t)
+        assertEquals(6, launch.attempts)
+        assertEquals(false, launch.pending)
+    }
+
+    @Test
+    fun detectShellWithoutMistakingTimeoutOrBadHeaderForStock() {
+        assertEquals(WatchOS.FIGOS, WatchOS.running(0xfc))
+        assertEquals(WatchOS.STOCK, WatchOS.running(0))
+        assertEquals(WatchOS.STOCK, WatchOS.running(23))
+        assertNull(WatchOS.running(0xff))
+        assertNull(WatchOS.shellInfo(null))
+        assertNull(WatchOS.shellInfo(byteArrayOf(0)))
+        assertNull(WatchOS.shellInfo(byteArrayOf(2)))
+        assertEquals(WatchOS.STOCK, WatchOS.shellInfo(byteArrayOf(1)))
+        val header = hex("005750324101000200") + ByteArray(56)
+        assertEquals(WatchOS.FIGOS, WatchOS.shellInfo(header))
+        header[7] = 0
+        assertNull(WatchOS.shellInfo(header))
+    }
+
+    @Test
+    fun figOsOnlyAnswersVelaAndFitsTheChannel() {
+        val link = FigNav()
+        val ask = hex("52315156f66e3151")
+        assertNull(link.request(ask))
+        assertNull(link.request("R1Iother".toByteArray()))
+        assertNull(link.request(ask))
+        assertNull(link.request("R1Ivela".toByteArray()))
+        assertArrayEquals(WatchNav.ASK, link.request(ask))
+        assertNull(link.request(ask))
+        assertArrayEquals(hex("523141560000016e3150000300"), FigNav.reply(WatchNav.places(0, 3, 0)))
+        WatchNav.route(0, 1, List(512) { intArrayOf(it, it) }).forEach {
+            org.junit.Assert.assertTrue(FigNav.reply(it).size <= 128)
+        }
+    }
+
+    @Test
     fun framesMatchThePythonHost() {
         assertArrayEquals(
             hex("f50010ffff0001000190a7d7a03ccf08ff2d1d1569f9684f3d6223"),

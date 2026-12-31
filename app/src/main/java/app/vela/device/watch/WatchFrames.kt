@@ -17,6 +17,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 object WatchFrames {
     const val SYSTEM = 0xFFFF
+    const val INFO = 0x90A0
     const val MSG = 0x90A5
     const val PING = 0x90A7
     const val EVENT = 0xB0A6

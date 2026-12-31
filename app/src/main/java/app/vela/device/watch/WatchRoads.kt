@@ -26,8 +26,8 @@ object WatchRoads {
     const val MAX_POINTS = 1150
     const val MAX_LINES = 230
     /** Points a line record holds (`ROAD_LINE_MAX`); a longer street goes as pieces sharing an end. */
-    const val LINE_MAX = 30
-    private const val BODY_MAX = 124 // a message is 128 B: "n1", kind, seq
+    const val LINE_MAX = 28
+    private const val BODY_MAX = 117 // 128 less the figOS reply header and n1, kind, seq
     private const val THIN_M = 5.0
 
     // OpenMapTiles classes. Paths, tracks, service roads and rails are clutter at this size.

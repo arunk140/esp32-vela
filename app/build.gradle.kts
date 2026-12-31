@@ -28,6 +28,8 @@ android {
         // This fork installs as com.arunk140.vela so it sits beside upstream's app.vela. The code's
         // namespace stays app.vela. `-PappId=<id>` builds under another package name.
         applicationId = (project.findProperty("appId") as String?)?.takeIf { it.isNotBlank() } ?: "com.arunk140.vela"
+        manifestPlaceholders["velaAppLabel"] =
+            if (applicationId == "com.arunk140.vela.figos") "Vela Watch" else "@string/app_name"
         minSdk = 26
         targetSdk = 35
         // Overridable from CI: -PappVersionCode / -PappVersionName (ci.yml derives them from the

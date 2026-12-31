@@ -40,10 +40,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import kotlin.math.roundToInt
 
@@ -69,8 +72,11 @@ class WatchService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var loop: Job? = null
+    private var driveObserver: Job? = null
     private var locationJob: Job? = null
     private var foreground = false
+    private var locationForeground = false
+    private var linkedAddress: String? = null
 
     private var lastFix: Location? = null
     private var course = 0f
@@ -79,6 +85,7 @@ class WatchService : Service() {
 
     // what the open watch app holds
     private var seq = 0
+    private val figLaunch = FigNav.Launch()
     private var routeId = 0
     private var sentRoute: Route? = null
     private var geometry: WatchDrive.Geometry? = null
@@ -102,43 +109,78 @@ class WatchService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         WatchPrefs.load(this)
-        if (intent?.action == ACTION_STOP || !WatchPrefs.enabled.value || WatchPrefs.address.value == null ||
+        if (!WatchPrefs.enabled.value || WatchPrefs.address.value == null ||
             !DeviceService.hasBluetooth(this)
         ) {
             shutDown()
             return START_NOT_STICKY
         }
-        if (!foreground) {
+        if (!foreground || (!locationForeground && app.vela.ui.AppVisibility.foreground.value)) {
             try {
                 startForegroundTyped(notification(state.value))
                 foreground = true
             } catch (t: Throwable) {
                 Log.w(TAG, "foreground start refused: ${t.javaClass.simpleName}")
-                shutDown()
-                return START_NOT_STICKY
+                if (!foreground) {
+                    shutDown()
+                    publish(State.BLOCKED)
+                    return START_NOT_STICKY
+                }
             }
         }
-        startLocation()
+        if (linkedAddress != WatchPrefs.address.value) {
+            loop?.cancel()
+            loop = null
+            linkedAddress = WatchPrefs.address.value
+            WatchPrefs.detected.value = null
+            if (navSession.state.value.navigating) figLaunch.begin(auto = true)
+        }
+        if (driveObserver?.isActive != true) driveObserver = scope.launch {
+            navSession.state.collect { observeDrive(it) }
+        }
+        observeDrive(navSession.state.value)
         if (loop?.isActive != true) loop = scope.launch { run() }
         return START_STICKY
     }
 
+    private fun observeDrive(s: NavSession.State) {
+        if (s.navigating && !s.arrived && !s.paused) {
+            startLocation()
+        } else if (locationJob != null) {
+            locationJob?.cancel()
+            locationJob = null
+            lastFix = null
+            course = 0f
+        }
+        val drive = s.driveId.takeIf { s.navigating && !s.arrived }
+        if (figLaunch.navigation(drive)) {
+            launchStatus.value = "Drive started. Waiting for the watch…"
+            wakeLink.trySend(Unit)
+        }
+    }
+
     override fun onDestroy() {
         scope.cancel()
-        publish(State.OFF)
+        openRequested = false
+        launchStatus.value = null
+        if (state.value != State.BLOCKED) publish(State.OFF)
         super.onDestroy()
     }
 
     private fun startLocation() {
-        if (locationJob != null) return
+        if (locationJob?.isActive == true) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED
         ) return
         locationJob = scope.launch {
-            locationProvider.updates().collect { loc ->
-                if (loc.latitude == 0.0 && loc.longitude == 0.0) return@collect
-                lastFix = loc
-                course = courseFor(loc)
+            try {
+                locationProvider.updates().collect { loc ->
+                    if (loc.latitude == 0.0 && loc.longitude == 0.0) return@collect
+                    lastFix = loc
+                    course = courseFor(loc)
+                }
+            } catch (_: SecurityException) {
+                lastFix = null
             }
         }
     }
@@ -146,14 +188,20 @@ class WatchService : Service() {
     /** Connect, feed, and on any loss connect again, backing off to half a minute. */
     private suspend fun run() {
         var backoff = 2_000L
-        while (scope.isActive) {
-            val device = WatchPrefs.address.value?.let { a ->
-                getSystemService(BluetoothManager::class.java)?.adapter?.takeIf { it.isEnabled }
-                    ?.bondedDevices?.firstOrNull { it.address == a }
+        while (currentCoroutineContext().isActive) {
+            val device = try {
+                linkedAddress?.let { a ->
+                    getSystemService(BluetoothManager::class.java)?.adapter?.takeIf { it.isEnabled }
+                        ?.bondedDevices?.firstOrNull { it.address == a }
+                }
+            } catch (_: SecurityException) {
+                shutDown()
+                publish(State.BLOCKED)
+                return
             }
             if (device == null) {
                 publish(State.CONNECTING)
-                delay(backoff)
+                reconnectDelay(backoff)
                 backoff = (backoff * 2).coerceAtMost(30_000L)
                 continue
             }
@@ -161,21 +209,33 @@ class WatchService : Service() {
             val session = WatchSession(this)
             try {
                 session.open(device)
+                session.detect()
                 backoff = 2_000L
                 feed(session)
             } catch (t: Throwable) {
-                if (t is kotlinx.coroutines.CancellationException) throw t
+                // A single GATT operation's timeout is recoverable. Only stop on parent cancellation.
+                if (!currentCoroutineContext().isActive) throw t
                 Log.w(TAG, "watch link: ${t.javaClass.simpleName}")
             } finally {
                 session.close()
+                WatchPrefs.detected.value = null
             }
-            delay(backoff)
+            publish(State.CONNECTING)
+            reconnectDelay(backoff)
             backoff = (backoff * 2).coerceAtMost(30_000L)
         }
     }
 
+    private suspend fun reconnectDelay(backoff: Long) {
+        val urgent = openRequested || navSession.state.value.navigating
+        withTimeoutOrNull(if (urgent) minOf(backoff, 1500L) else backoff) { wakeLink.receive() }
+    }
+
     /** Runs while the link is up. Returns when it is lost. */
     private suspend fun feed(session: WatchSession) {
+        if (session.os == WatchOS.FIGOS) return feedFigOS(session)
+        openRequested = false
+        launchStatus.value = null
         var appOpen = false
         var silent = 0
         forgetWatch()
@@ -206,6 +266,88 @@ class WatchService : Service() {
         }
     }
 
+    // The running slot belongs to figOS itself. Only send a tick when Vela Nav asks for it.
+    private suspend fun feedFigOS(session: WatchSession) {
+        val link = FigNav()
+        forgetWatch()
+        publish(State.FIG_READY)
+        var last = 0L
+        var pingAt = 0L
+        var silent = 0
+        while (session.isOpen) {
+            // Reconcile on connection and each tick, including a drive already active at service start.
+            observeDrive(navSession.state.value)
+            if (openRequested) {
+                openRequested = false
+                figLaunch.begin()
+            }
+            var requested = false
+            while (true) {
+                val event = session.events.tryReceive().getOrNull() ?: break
+                if (figLaunch.pending && event.firstOrNull() == '@'.code.toByte()) {
+                    val reply = event.decodeToString()
+                    figLaunch.screen(reply, android.os.SystemClock.elapsedRealtime())
+                    if (reply.startsWith("@OK open vela")) {
+                        figLaunch.accepted(android.os.SystemClock.elapsedRealtime())
+                        launchStatus.value = "figOS accepted open. Waiting for Vela Nav…"
+                    }
+                    if (reply.startsWith("@ERR open")) {
+                        figLaunch.confirm()
+                        launchStatus.value = "figOS refused to open Vela Nav. Check the watch installation."
+                    }
+                }
+                val body = link.request(event) ?: continue
+                requested = true
+                if (body.contentEquals(WatchNav.ASK)) wantSnapshot = true
+                WatchNav.action(body)?.let { startShortcut(if (it == WatchNav.P_HOME) ShortcutKind.HOME else ShortcutKind.WORK) }
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (figLaunch.pending) {
+                if (figLaunch.ready(now, requested)) {
+                    launchStatus.value = "Vela Nav is open on the watch."
+                } else if (figLaunch.due(now)) {
+                    val attempt = "${figLaunch.attempts}/${FigNav.Launch.MAX_TRIES}"
+                    launchStatus.value = "Opening Vela Nav ($attempt)…"
+                    val result = session.send(FigNav.open)
+                    if (figLaunch.pending && result != WatchSession.OK) {
+                        launchStatus.value = "Watch did not accept open (status $result, attempt $attempt)."
+                    }
+                    wantSnapshot = true
+                    pingAt = 0
+                    continue
+                } else if (figLaunch.probeDue(now)) {
+                    launchStatus.value = "Checking the watch screen…"
+                    session.send(FigNav.info)
+                    pingAt = 0
+                } else if (!figLaunch.pending) {
+                    launchStatus.value = "No response from Vela Nav. Wake the watch and tap Open on watch."
+                }
+            }
+            if (requested) {
+                last = now
+                publish(State.SHOWING)
+                if (push(session) == WatchSession.OK) silent = 0 else {
+                    wantSnapshot = true
+                    if (++silent >= 3) return
+                }
+            } else if (now >= pingAt) {
+                // Older firmware flushes queued EVENTs only in response to host traffic.
+                val recent = last != 0L && now - last <= 4000
+                if (!recent) {
+                    publish(if (navSession.state.value.navigating) State.CONNECTED else State.FIG_READY)
+                    forgetWatch()
+                }
+                if (session.ping(1500) != null) silent = 0 else if (++silent >= 3) return
+                pingAt = now + when {
+                    figLaunch.pending -> 180L
+                    recent || navSession.state.value.navigating -> 400L
+                    else -> 1000L
+                }
+            }
+            delay(80)
+        }
+    }
+
     /** The watch app closed (or never opened): it holds nothing, so the next open starts over. */
     private fun forgetWatch() {
         sentRoute = null
@@ -216,7 +358,8 @@ class WatchService : Service() {
     }
 
     private suspend fun send(session: WatchSession, build: (Int) -> ByteArray): Int {
-        val r = session.send(build(seq and 0xFF))
+        val packet = build(seq and 0xFF)
+        val r = session.send(if (session.os == WatchOS.FIGOS) FigNav.reply(packet) else packet)
         if (r == WatchSession.OK) seq++ // the watch counts only what reached it
         return r
     }
@@ -241,14 +384,19 @@ class WatchService : Service() {
         val route = s.route?.takeIf { frame.active }
         if (snapshot || route !== sentRoute) {
             val g = route?.let { WatchDrive.geometry(it.polyline) }
+            geometry = g
             if (g != null) {
+                // Show the maneuver before transferring up to 512 points and the nearby streets.
+                if (session.os == WatchOS.FIGOS && snapshot) {
+                    val first = send(session) { WatchNav.state(it, stateFor(s, frame, false)) }
+                    if (first != WatchSession.OK) return first
+                }
                 routeId = (routeId + 1) and 0xFF
                 for ((kind, body) in WatchNav.routeParts(routeId, g.points, WatchDrive.frame(g.origin))) {
                     val r = send(session) { WatchNav.msg(kind, it, body) }
                     if (r != WatchSession.OK) return r
                 }
             }
-            geometry = g
             sentRoute = route
             // the watch dropped its streets with the new line: the same set again if it is in this frame
             roadsQueue.clear()
@@ -418,6 +566,7 @@ class WatchService : Service() {
     }
 
     private fun shutDown() {
+        driveObserver?.cancel()
         loop?.cancel()
         locationJob?.cancel()
         locationJob = null
@@ -428,8 +577,9 @@ class WatchService : Service() {
     }
 
     private fun startForegroundTyped(n: Notification) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, n)
+            locationForeground = true
             return
         }
         val located = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
@@ -440,6 +590,7 @@ class WatchService : Service() {
                     NOTIF_ID, n,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
                 )
+                locationForeground = true
                 return
             } catch (t: Throwable) {
                 Log.w(TAG, "location type refused: ${t.javaClass.simpleName}")
@@ -471,14 +622,15 @@ class WatchService : Service() {
 
     enum class State(val label: Int) {
         OFF(R.string.watch_state_off),
+        BLOCKED(R.string.watch_state_blocked),
         CONNECTING(R.string.watch_state_connecting),
         CONNECTED(R.string.watch_state_connected),
+        FIG_READY(R.string.watch_fig_ready),
         SHOWING(R.string.watch_state_showing),
     }
 
     companion object {
         private const val TAG = "VelaWatch"
-        private const val ACTION_STOP = "app.vela.watch.STOP"
         private const val CHANNEL_ID = "vela_watch"
         private const val NOTIF_ID = 45
         private const val TICK_MS = 1_000L
@@ -493,18 +645,35 @@ class WatchService : Service() {
         private const val MOVING_MPS = 1.5f
 
         val state = mutableStateOf(State.OFF)
+        val launchStatus = mutableStateOf<String?>(null)
+        private var openRequested = false
+        private val wakeLink = Channel<Unit>(Channel.CONFLATED)
+
+        fun openOnWatch(context: Context) {
+            openRequested = true
+            launchStatus.value = "Waiting for watch connection…"
+            wakeLink.trySend(Unit)
+            start(context)
+        }
 
         fun start(context: Context) {
             WatchPrefs.load(context)
-            if (!WatchPrefs.enabled.value || WatchPrefs.address.value == null || !DeviceService.hasBluetooth(context)) return
+            if (!WatchPrefs.enabled.value || WatchPrefs.address.value == null) return
+            if (!DeviceService.hasBluetooth(context)) {
+                state.value = State.BLOCKED
+                return
+            }
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, WatchService::class.java))
-            }.onFailure { Log.w(TAG, "could not start the watch service") }
+            }.onFailure {
+                if (state.value == State.OFF) state.value = State.BLOCKED
+                Log.w(TAG, "could not start the watch service: ${it.javaClass.simpleName}")
+            }
         }
 
         fun stop(context: Context) {
-            if (state.value == State.OFF) return
-            runCatching { context.startService(Intent(context, WatchService::class.java).setAction(ACTION_STOP)) }
+            context.stopService(Intent(context, WatchService::class.java))
+            state.value = State.OFF
         }
     }
 }

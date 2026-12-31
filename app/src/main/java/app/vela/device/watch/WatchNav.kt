@@ -16,7 +16,7 @@ object WatchNav {
     const val F_FIX = 16
     const val F_CLOCK24 = 32
     const val F_SNAPSHOT = 64
-    const val CHUNK = 30
+    const val CHUNK = 28 // leave room for figOS's 7-byte reply header
     const val TEXT_MAX = 100
     val ASK = byteArrayOf('n'.code.toByte(), '1'.code.toByte(), 'Q'.code.toByte())
 

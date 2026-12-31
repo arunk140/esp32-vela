@@ -8,6 +8,8 @@ object WatchPrefs {
     private const val FILE = "watch_link"
     val address = mutableStateOf<String?>(null)
     val enabled = mutableStateOf(false)
+    // Display only. Each BLE session chooses its own protocol after connecting.
+    val detected = mutableStateOf<WatchOS?>(null)
     private var loaded = false
 
     fun load(context: Context) {
@@ -21,6 +23,7 @@ object WatchPrefs {
     }
 
     fun setAddress(context: Context, a: String) {
+        detected.value = null
         address.value = a
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putString("address", a).apply()
     }
