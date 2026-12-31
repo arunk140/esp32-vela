@@ -40,12 +40,16 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
     var onDrop: (() -> Unit)? = null
     @Volatile var isOpen = false
         private set
+    lateinit var os: WatchOS
+        private set
 
     private var gatt: BluetoothGatt? = null
     @Volatile private var key: ByteArray? = null
-    private var mtu = 23
-    private var connected: CompletableDeferred<Boolean>? = null
-    private var pending: CompletableDeferred<Int>? = null
+    @Volatile private var mtu = 23
+    @Volatile private var connected: CompletableDeferred<Boolean>? = null
+    private enum class Op { MTU, DISCOVER, WRITE, SUBSCRIBE }
+    private class Pending(val type: Op, val result: CompletableDeferred<Int> = CompletableDeferred())
+    @Volatile private var pending: Pending? = null
     private val parser = WatchFrames.Parser()
     private val replies = Channel<WatchFrames.Frame>(Channel.UNLIMITED)
     private val shell = Channel<ByteArray>(Channel.UNLIMITED)
@@ -58,7 +62,9 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
                 return
             }
             connected?.complete(false)
-            pending?.completeExceptionally(IllegalStateException("link dropped"))
+            pending?.result?.completeExceptionally(IllegalStateException("link dropped"))
+            replies.close(IllegalStateException("link dropped"))
+            shell.close(IllegalStateException("link dropped"))
             if (isOpen) {
                 isOpen = false
                 onDrop?.invoke()
@@ -66,20 +72,20 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            pending?.complete(status)
+            pending?.takeIf { it.type == Op.DISCOVER }?.result?.complete(status)
         }
 
         override fun onMtuChanged(g: BluetoothGatt, m: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) mtu = m
-            pending?.complete(status)
+            pending?.takeIf { it.type == Op.MTU }?.result?.complete(status)
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            pending?.complete(status)
+            pending?.takeIf { it.type == Op.WRITE }?.result?.complete(status)
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            pending?.complete(status)
+            pending?.takeIf { it.type == Op.SUBSCRIBE }?.result?.complete(status)
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
@@ -108,15 +114,19 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
         replies.trySend(f)
     }
 
-    private suspend fun op(what: String, start: (BluetoothGatt) -> Boolean): Int {
+    private suspend fun op(what: Op, start: (BluetoothGatt) -> Boolean): Int {
         val g = gatt ?: error("not connected")
-        val d = CompletableDeferred<Int>()
+        val d = Pending(what)
         pending = d
-        repeat(50) {
-            if (start(g)) return withTimeout(6000) { d.await() }
-            delay(20) // the stack is busy
+        try {
+            repeat(50) {
+                if (start(g)) return withTimeout(6000) { d.result.await() }
+                delay(20) // the stack is busy
+            }
+            error("$what: the phone refused to start it")
+        } finally {
+            pending = null
         }
-        error("$what: the phone refused to start it")
     }
 
     private fun chr(uuid: UUID): BluetoothGattCharacteristic? =
@@ -127,7 +137,7 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
         // one ATT write per frame, with response when it does not fit MTU − 3
         val type = if (data.size <= mtu - 3) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        op("write") { g ->
+        val status = op(Op.WRITE) { g ->
             if (Build.VERSION.SDK_INT >= 33) {
                 g.writeCharacteristic(c, data, type) == BluetoothGatt.GATT_SUCCESS
             } else {
@@ -139,15 +149,16 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
                 g.writeCharacteristic(c)
             }
         }
+        if (status != BluetoothGatt.GATT_SUCCESS) error("watch write failed: $status")
     }
 
     private suspend fun subscribe(uuid: UUID) {
         val c = chr(uuid) ?: error("characteristic missing")
         val g = gatt ?: error("not connected")
-        g.setCharacteristicNotification(c, true)
+        check(g.setCharacteristicNotification(c, true)) { "could not enable watch notifications" }
         val d = c.getDescriptor(CCCD) ?: return
         val on = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        op("subscribe") {
+        val status = op(Op.SUBSCRIBE) {
             if (Build.VERSION.SDK_INT >= 33) {
                 it.writeDescriptor(d, on) == BluetoothGatt.GATT_SUCCESS
             } else {
@@ -157,6 +168,7 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
                 it.writeDescriptor(d)
             }
         }
+        if (status != BluetoothGatt.GATT_SUCCESS) error("watch subscription failed: $status")
     }
 
     private suspend fun at(command: String): String {
@@ -176,9 +188,9 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
         gatt = device.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
         if (withTimeoutOrNull(15_000) { c.await() } != true) error("could not connect a GATT client")
         say("✓ 3. second GATT client connected")
-        runCatching { op("mtu") { it.requestMtu(247) } }
+        runCatching { op(Op.MTU) { it.requestMtu(247) } }
         say("• MTU $mtu")
-        if (op("discover") { it.discoverServices() } != BluetoothGatt.GATT_SUCCESS) error("service discovery failed")
+        if (op(Op.DISCOVER) { it.discoverServices() } != BluetoothGatt.GATT_SUCCESS) error("service discovery failed")
         val missing = listOf(CMD_W, CMD_N, SHELL_W, SHELL_N).count { chr(it) == null }
         if (missing > 0) error("$missing watch characteristics missing")
         say("✓ 4. command and shell services found")
@@ -209,10 +221,19 @@ class WatchSession(private val ctx: Context, private val say: (String) -> Unit =
     }
 
     /** Null when the firmware does not answer (stock firmware, a stub without K, a dead link). */
-    suspend fun ping(): Pong? {
-        val r = request(WatchFrames.PING, byteArrayOf(0)) ?: return null
+    suspend fun ping(timeoutMs: Long = 4000): Pong? {
+        val r = request(WatchFrames.PING, byteArrayOf(0), timeoutMs) ?: return null
         if (r.size != 3 || r[0].toInt() != 0) return null
         return Pong(r[1].toInt() and 0xFF, r[2].toInt() and 0xFF)
+    }
+
+    suspend fun detect(): Pong {
+        val pong = ping(1800) ?: ping() ?: error("No PING reply. Vela needs figOS or the stock App Loader.")
+        os = WatchOS.running(pong.slot)
+            ?: WatchOS.shellInfo(request(WatchFrames.INFO, byteArrayOf(WatchOS.SHELL.toByte()), 2000))
+            ?: error("Could not identify the watch firmware. Wake the watch and retry.")
+        WatchPrefs.detected.value = os
+        return pong
     }
 
     /**

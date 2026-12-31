@@ -86,12 +86,12 @@ object WatchProbe {
             scope.launch { linked.value = false }
         }
         s.open(watch)
-        val pong = s.ping()
-            ?: error("7. no PING reply: stock firmware, or a stub older than 2026-11-13 (no channel key)")
+        val pong = s.detect()
         linked.value = true
-        say("✓ 7. patched firmware answered the PING")
+        say("✓ 7. Detected ${s.os.label}")
         say(
             when {
+                s.os == WatchOS.FIGOS -> "• Send demo drive will open Vela Nav on figOS"
                 pong.slot == 0xFF -> "• no watch app is open. Open Vela Nav on the watch, then Send demo drive"
                 pong.flags and 2 != 0 -> "• an app runs in slot ${pong.slot} but is paused (a popup covers it)"
                 pong.flags and 1 == 0 -> "• the app in slot ${pong.slot} is too old for messages (ABI 1.0)"
@@ -118,7 +118,7 @@ object WatchProbe {
 
     private suspend fun send(data: ByteArray): Boolean {
         val s = session ?: error("not linked")
-        return when (s.send(data)) {
+        return when (s.send(if (s.os == WatchOS.FIGOS) FigNav.reply(data) else data)) {
             WatchSession.OK -> true
             WatchSession.NO_APP -> error("Vela Nav is not open on the watch")
             WatchSession.NO_REPLY -> error("no reply to a message")
@@ -127,6 +127,34 @@ object WatchProbe {
     }
 
     private suspend fun runDemo() {
+        if (session?.os == WatchOS.FIGOS) {
+            val s = session ?: error("not linked")
+            while (s.events.tryReceive().isSuccess) Unit
+            val link = FigNav()
+            val launch = FigNav.Launch().apply { begin() }
+            while (launch.pending) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                var requested = false
+                while (true) {
+                    val event = s.events.tryReceive().getOrNull() ?: break
+                    if (event.firstOrNull() == '@'.code.toByte()) {
+                        val line = event.decodeToString()
+                        if (line.startsWith("@ERR open")) error("Check Vela Nav is installed")
+                        if (line.startsWith("@OK open vela")) launch.accepted(now)
+                        launch.screen(line, now)
+                    }
+                    if (link.request(event) != null) requested = true
+                }
+                when {
+                    launch.ready(now, requested) -> break
+                    launch.due(now) -> s.send(FigNav.open)
+                    !launch.pending -> error("Vela Nav did not open. Wake the watch and retry.")
+                    launch.probeDue(now) -> s.send(FigNav.info)
+                    else -> s.ping(1500)
+                }
+                delay(180)
+            }
+        }
         // north 600 m, right 400 m, a slight left for 350 m: a route in metres from the drive's origin
         val pts = (0..30).map { intArrayOf(0, it * 20) } +
             (1..20).map { intArrayOf(it * 20, 600) } +

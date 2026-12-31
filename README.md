@@ -39,6 +39,8 @@ time. It also drives a Bluetooth ESP32 nav display (Settings → Nav device).
   the watch and turn on **Show navigation on the watch**.
 - **Watch:** the [patched firmware and App Loader](https://fmc.freethinkel.dev/firmware), then Vela Nav
   from the [FMC store](https://fmc.freethinkel.dev/apps).
+- **Link:** if the Bluetooth link drops, Vela connects again by itself, faster during a drive. Starting a
+  drive also brings back a link Android had stopped.
 - **Privacy:** the watch gets positions as metres from the start of the route, never latitude and
   longitude, and never the destination's name.
 

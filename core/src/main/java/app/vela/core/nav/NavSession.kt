@@ -77,6 +77,8 @@ class NavSession @Inject constructor(
         /** The last same-course re-check's figures for the trip ahead, which color the time left
          *  while fresh ([TripTraffic], [tripTraffic]). */
         val tripAhead: TripTraffic.Ahead? = null,
+        /** Stable through reroutes, pause and resume. A new start can replace a live drive directly. */
+        val driveId: Long = 0,
     ) {
         /** The grade of the trip ahead for the time left, the phone's and the car's
          *  ([TripTraffic.grade]); [stale]: [NavSession.trafficStale]. */
@@ -91,6 +93,7 @@ class NavSession @Inject constructor(
     data class NextStop(val label: String, val distanceM: Double, val seconds: Double, val atM: Double = Double.POSITIVE_INFINITY)
 
     private val _state = MutableStateFlow(State())
+    private var nextDriveId = 0L
     val state: StateFlow<State> = _state.asStateFlow()
 
     // The voice says the drive's route's own Latin names (Route.roadNamesLatin) whatever screen is
@@ -469,6 +472,7 @@ class NavSession @Inject constructor(
         // about what is read aloud, never about what is shown.
         _state.value = State(
             navigating = true,
+            driveId = ++nextDriveId,
             route = route,
             nav = seedNav,
             nextStop = synchronized(stopLock) { nextStop(route, this.stops, stopMarks, passedStops, seedNav) },

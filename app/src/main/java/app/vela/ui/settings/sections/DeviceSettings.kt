@@ -40,6 +40,7 @@ import app.vela.device.DeviceMediaListener
 import app.vela.device.DeviceQrScanner
 import app.vela.device.DeviceService
 import app.vela.device.watch.WatchPrefs
+import app.vela.device.watch.WatchOS
 import app.vela.device.watch.WatchProbe
 import app.vela.device.watch.WatchService
 import app.vela.ui.VelaDialog
@@ -341,11 +342,15 @@ private fun WatchTestSection() {
         if (granted) WatchProbe.linkTest(context)
     }
     val servicePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) WatchService.start(context)
+        if (granted) {
+            WatchPrefs.setEnabled(context, true)
+            WatchService.start(context)
+        }
     }
     var picking by remember { mutableStateOf(false) }
     remember { WatchPrefs.load(context) }
     val chosen = WatchPrefs.address.value
+    val os = WatchPrefs.detected.value
     var candidates by remember { mutableStateOf(emptyList<WatchProbe.Candidate>()) }
     val listPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -356,7 +361,11 @@ private fun WatchTestSection() {
     SettingsGroup(stringResource(R.string.watch_test)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
             Text(
-                stringResource(R.string.watch_test_hint),
+                stringResource(when (os) {
+                    WatchOS.FIGOS -> R.string.watch_fig_hint
+                    WatchOS.STOCK -> R.string.watch_test_hint
+                    null -> R.string.watch_detect_hint
+                }),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -388,7 +397,6 @@ private fun WatchTestSection() {
                             WatchPrefs.setAddress(context, c.address)
                             picking = false
                             // a running link moves to the new watch
-                            WatchService.stop(context)
                             WatchService.start(context)
                         },
                     ) {
@@ -398,7 +406,7 @@ private fun WatchTestSection() {
             }
             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 FilledTonalButton(
-                    enabled = !WatchProbe.running.value && chosen != null,
+                    enabled = !WatchProbe.running.value && chosen != null && !WatchPrefs.enabled.value,
                     modifier = Modifier.dpadHighlight(ButtonDefaults.filledTonalShape),
                     onClick = {
                         if (DeviceService.hasBluetooth(context)) WatchProbe.linkTest(context)
@@ -427,7 +435,19 @@ private fun WatchTestSection() {
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
+            if (os == WatchOS.FIGOS && WatchPrefs.enabled.value) {
+                androidx.compose.material3.OutlinedButton(onClick = { WatchService.openOnWatch(context) }) {
+                    Text("Open on watch")
+                }
+                WatchService.launchStatus.value?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            }
         }
+        GroupDivider()
+        Text(
+            stringResource(R.string.watch_os, os?.label ?: stringResource(R.string.watch_auto)),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            style = MaterialTheme.typography.bodyLarge,
+        )
         GroupDivider()
         ToggleRow(
             label = stringResource(R.string.watch_show_nav),
@@ -438,14 +458,18 @@ private fun WatchTestSection() {
                     WatchService.stop(context)
                 } else if (chosen != null) {
                     WatchProbe.close()
-                    WatchPrefs.setEnabled(context, true)
-                    if (DeviceService.hasBluetooth(context)) WatchService.start(context)
+                    if (DeviceService.hasBluetooth(context)) {
+                        WatchPrefs.setEnabled(context, true)
+                        WatchService.start(context)
+                    }
                     else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         servicePermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
                     }
                 }
             },
             hint = if (WatchPrefs.enabled.value) stringResource(WatchService.state.value.label)
+            else if (os == WatchOS.FIGOS) stringResource(R.string.watch_fig_hint)
+            else if (os == null) stringResource(R.string.watch_detect_hint)
             else stringResource(R.string.watch_show_nav_hint),
         )
     }
